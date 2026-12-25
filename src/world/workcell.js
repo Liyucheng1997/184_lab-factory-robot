@@ -3,17 +3,14 @@ import * as THREE from 'three';
 import { CELL, TRANSFER_H, CELL_ROWS, PROCESS } from '../config.js';
 import { cx, cz } from '../core/grid.js';
 import { Batcher } from '../core/batcher.js';
-import { M, lightMat, signMesh, canvasTex, tiledPlane } from '../core/materials.js';
+import { P } from '../core/paint.js';
+import { M, signMesh, tiledPlane } from '../core/materials.js';
+import { buildMachine, MACH } from './machine.js';
 import { Proc, tween } from '../core/proc.js';
 import { Conveyor } from './conveyor.js';
 import { RobotArm } from './arm.js';
 
-const MACH_W = 3.5;
-const MACH_D = 2.6;
-const MACH_H = 2.65;
-const DOOR_W = 1.4;
-const TABLE_Y = 1.02;    // 夹具顶面
-const CHUCK_IN = 0.95;   // 夹具距机床前面板
+const { H: MACH_H, DOOR_W, TABLE_Y, CHUCK_IN } = MACH;
 
 export class Workcell {
   constructor(scene, grid, index, c0, events) {
@@ -42,11 +39,18 @@ export class Workcell {
     this.home = new THREE.Vector3(this.xc, 1.75, cz(CELL_ROWS.armR) - 0.9);
     this.armHome();
 
-    const sign = signMesh([this.code, { text: this.name, font: 'bold 40px "Microsoft YaHei"', color: '#9fd3ff' }],
-      1.7, 0.66, { w: 256, h: 100, bg: '#1b2531' });
-    sign.position.set(this.xc, MACH_H + 0.5, this.zFront - 0.04);
-    sign.rotation.y = Math.PI;
-    scene.add(sign);
+    // 单元吊牌：前后双面
+    for (const f of [0, 1]) {
+      const sign = signMesh([{ t: this.code, size: 92, weight: 800 }, { t: this.name, size: 44, color: '#9fd0f2', weight: 600 }],
+        1.5, 0.56, { w: 512, bg: '#13283c', bar: '#f06a08' });
+      sign.position.set(this.xc, MACH_H + 0.78, this.zFront + 0.35 + (f ? 0.012 : -0.012));
+      sign.rotation.y = f ? 0 : Math.PI;
+      scene.add(sign);
+    }
+    const sb = new Batcher();
+    for (const s of [-1, 1]) sb.box(P.galv, 0.03, 0.56, 0.03, this.xc + s * 0.62, MACH_H + 0.28, this.zFront + 0.35);
+    sb.box(P.steelDark, 1.54, 0.6, 0.02, this.xc, MACH_H + 0.78, this.zFront + 0.35);
+    sb.flush(scene);
 
     this.proc = new Proc(this.run());
   }
@@ -59,134 +63,26 @@ export class Workcell {
 
   // ---------------------------------------------------------------- 机床
   buildMachine(scene) {
-    const g = new THREE.Group();
-    g.position.set(this.xc, 0, this.zFront);
-    scene.add(g);
-    const b = new Batcher();
-    const W = MACH_W, D = MACH_D, H = MACH_H;
-    const body = M.paintWhite;
-    // 底座 / 侧板 / 背板 / 顶板（前侧留门洞）
-    b.box(M.steelDark, W + 0.06, 0.32, D + 0.06, 0, 0.16, D / 2);
-    b.box(body, 0.06, H - 0.32, D, -W / 2 + 0.03, 0.32 + (H - 0.32) / 2, D / 2);
-    b.box(body, 0.06, H - 0.32, D, W / 2 - 0.03, 0.32 + (H - 0.32) / 2, D / 2);
-    b.box(body, W, H - 0.32, 0.06, 0, 0.32 + (H - 0.32) / 2, D - 0.03);
-    b.box(body, W, 0.06, D, 0, H - 0.03, D / 2);
-    const side = (W - DOOR_W) / 2;
-    b.box(body, side, H - 0.32, 0.08, -W / 2 + side / 2, 0.32 + (H - 0.32) / 2, 0.04);
-    b.box(body, side, H - 0.32, 0.08, W / 2 - side / 2, 0.32 + (H - 0.32) / 2, 0.04);
-    b.box(body, DOOR_W, 0.55, 0.08, 0, 0.32 + 0.275, 0.04);     // 门下裙板
-    b.box(body, DOOR_W, 0.35, 0.08, 0, H - 0.175, 0.04);       // 门上楣
-    // 装饰色带
-    b.box(M.structBlue, W + 0.02, 0.12, 0.09, 0, H - 0.5, 0.04);
-    b.box(M.structBlue, 0.07, 0.12, D, -W / 2 + 0.02, H - 0.5, D / 2);
-    b.box(M.structBlue, 0.07, 0.12, D, W / 2 - 0.02, H - 0.5, D / 2);
-    // 内部：工作台 + 虎钳 + 立柱 + 主轴箱导轨
-    b.box(M.steelGrey, 1.6, 0.55, 1.0, 0, 0.32 + 0.275, CHUCK_IN);
-    b.box(M.galv, 1.4, 0.06, 0.8, 0, TABLE_Y - 0.12, CHUCK_IN);
-    b.box(M.steelDark, 0.42, 0.09, 0.36, 0, TABLE_Y - 0.045, CHUCK_IN);
-    b.box(M.steelGrey, 0.9, H - 0.7, 0.5, 0, 0.32 + (H - 0.7) / 2, D - 0.4);
-    // 排屑机（侧面伸出） + 切屑车
-    b.box(M.steelGrey, 0.5, 0.45, 1.6, W / 2 + 0.25, 0.4, D * 0.55);
-    b.beam(M.steelGrey, new THREE.Vector3(W / 2 + 0.25, 0.6, D * 0.55 + 0.8), new THREE.Vector3(W / 2 + 0.25, 1.1, D + 0.25), 0.45, 0.3);
-    b.box(M.structBlue, 0.6, 0.55, 0.6, W / 2 + 0.3, 0.3, D + 0.6);
-    // 冷却液箱 + 电柜
-    b.box(M.paintGrey, 0.8, 0.6, 0.5, -W / 2 + 0.6, 0.3, D + 0.3);
-    b.box(M.paintGrey, 1.1, 2.0, 0.55, -W / 2 + 0.7, 1.0, D + 0.32);
-    b.flush(g);
-
-    // 观察窗玻璃
-    const glass = new THREE.Mesh(new THREE.PlaneGeometry(side - 0.25, 1.1), M.glassTint);
-    for (const s of [-1, 1]) {
-      const w = glass.clone();
-      w.position.set(s * (W / 2 - side / 2), 1.55, -0.005);
-      w.rotation.y = Math.PI;
-      g.add(w);
-    }
-
-    // 推拉门（两扇，带视窗）
-    this.doors = [];
-    for (const s of [-1, 1]) {
-      const d = new THREE.Group();
-      const frame = new THREE.Mesh(new THREE.BoxGeometry(DOOR_W / 2, H - 0.32 - 0.9, 0.05), M.paintGrey);
-      frame.castShadow = true;
-      d.add(frame);
-      const win = new THREE.Mesh(new THREE.PlaneGeometry(DOOR_W / 2 - 0.16, 0.75), M.glassTint);
-      win.position.set(0, 0.1, -0.03);
-      win.rotation.y = Math.PI;
-      d.add(win);
-      const handle = new THREE.Mesh(new THREE.BoxGeometry(0.04, 0.4, 0.05), M.steelDark);
-      handle.position.set(-s * (DOOR_W / 4 - 0.07), 0, -0.05);
-      d.add(handle);
-      d.position.set(s * DOOR_W / 4, 0.32 + 0.55 + (H - 0.32 - 0.9) / 2, -0.03);
-      d.userData.closedX = s * DOOR_W / 4;
-      d.userData.s = s;
-      g.add(d);
-      this.doors.push(d);
-    }
+    const m = buildMachine(scene, this.xc, this.zFront);
+    this.machineGroup = m.group;
+    this.doors = m.doors;
+    this.spindle = m.spindle;
+    this.spindleTool = m.spindleTool;
+    this.workLight = m.workLight;
+    this.tower = m.tower;
+    this.screenTex = m.screenTex;
+    this.screenCtx = this.screenTex.image.getContext('2d');
+    this.spindleY = { up: 2.12, down: TABLE_Y + 0.79 };
+    this.spindle.position.set(0, this.spindleY.up, CHUCK_IN);
     this.doorOpen = 1;
     this.setDoor(1);
-
-    // 主轴箱（可升降）+ 主轴
-    this.spindle = new THREE.Group();
-    const head = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.6, 0.6), M.steelGrey);
-    head.position.set(0, 0, 0.15);
-    head.castShadow = true;
-    this.spindle.add(head);
-    this.spindleTool = new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.05, 0.3, 14), M.galv);
-    this.spindleTool.position.set(0, -0.42, 0);
-    this.spindle.add(this.spindleTool);
-    this.spindleY = { up: 2.1, down: TABLE_Y + 0.62 };
-    this.spindle.position.set(0, this.spindleY.up, CHUCK_IN);
-    g.add(this.spindle);
-
-    // 机内照明
-    this.workLight = new THREE.Mesh(new THREE.BoxGeometry(0.6, 0.03, 0.08), lightMat(0xeaf4ff, 0.6));
-    this.workLight.position.set(0, H - 0.12, 0.5);
-    g.add(this.workLight);
-
-    // 三色灯塔
-    this.tower = {};
-    const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.018, 0.3, 8), M.steelDark);
-    pole.position.set(W / 2 - 0.2, H + 0.15, 0.25);
-    g.add(pole);
-    ['red', 'amber', 'green'].forEach((k, i) => {
-      const col = { red: 0xff3b30, amber: 0xffb300, green: 0x34c759 }[k];
-      const m = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.055, 0.1, 16), lightMat(col, 0.05));
-      m.position.set(W / 2 - 0.2, H + 0.62 - i * 0.105, 0.25);
-      g.add(m);
-      this.tower[k] = m;
-    });
-    const cap = new THREE.Mesh(new THREE.CylinderGeometry(0.058, 0.058, 0.03, 16), M.steelDark);
-    cap.position.set(W / 2 - 0.2, H + 0.69, 0.25);
-    g.add(cap);
-
-    // 操作面板（悬臂式）带屏幕
-    this.screenTex = canvasTex(256, 160, () => {});
-    this.screenCtx = this.screenTex.image.getContext('2d');
-    const panel = new THREE.Group();
-    const box = new THREE.Mesh(new THREE.BoxGeometry(0.62, 0.8, 0.14), M.steelDark);
-    panel.add(box);
-    const screen = new THREE.Mesh(new THREE.PlaneGeometry(0.5, 0.31),
-      new THREE.MeshStandardMaterial({ map: this.screenTex, emissive: 0xffffff, emissiveMap: this.screenTex, emissiveIntensity: 0.9 }));
-    screen.position.set(0, 0.14, -0.075);
-    screen.rotation.y = Math.PI;
-    panel.add(screen);
-    const estop = new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.035, 0.04, 16), M.red);
-    estop.rotation.x = Math.PI / 2;
-    estop.position.set(0.2, -0.27, -0.09);
-    panel.add(estop);
-    panel.position.set(W / 2 + 0.05, 1.55, -0.25);
-    panel.rotation.y = -0.35;
-    g.add(panel);
     this.drawScreen();
-    this.machineGroup = g;
   }
 
   setDoor(k) {
     this.doorOpen = k;
     for (const d of this.doors) {
-      d.position.x = d.userData.closedX + d.userData.s * k * (DOOR_W / 2 - 0.05);
-      d.position.z = -0.03 - 0.07 * Math.min(1, k * 4);
+      d.position.x = d.userData.closedX + d.userData.s * k * (DOOR_W / 2 - 0.02);
     }
   }
 
@@ -203,22 +99,32 @@ export class Workcell {
 
   drawScreen(progress = 0) {
     const c = this.screenCtx;
-    c.fillStyle = '#071a2b';
-    c.fillRect(0, 0, 256, 160);
-    c.fillStyle = '#5ad1ff';
-    c.font = 'bold 22px Consolas, monospace';
-    c.fillText(this.code + '  O1024', 12, 30);
-    const color = { RUN: '#34c759', LOADING: '#5ad1ff', TOOL: '#ffb300', WAIT: '#ffb300', IDLE: '#9aa4ad' }[this.state];
+    const color = { RUN: '#35d07f', LOADING: '#4fc3ff', TOOL: '#ffb300', WAIT: '#ffb300', IDLE: '#9aa4ad' }[this.state];
+    const text = (t, x, y, font, fill) => { c.font = font; c.fillStyle = fill; c.fillText(t, x, y); };
+    c.fillStyle = '#0a1016';
+    c.fillRect(0, 0, 512, 320);
+    c.fillStyle = '#152431';
+    c.fillRect(0, 0, 512, 46);
+    text(this.code, 16, 33, '700 28px "Segoe UI"', '#ffffff');
+    text('O1024 / N' + String(10 + Math.floor(progress * 480)).padStart(4, '0'), 330, 31, '600 22px Consolas', '#8fb4cc');
     c.fillStyle = color;
-    c.font = 'bold 26px Consolas, monospace';
-    c.fillText({ RUN: 'CYCLE RUN', LOADING: 'ROBOT LOAD', TOOL: 'TOOL CHG', WAIT: 'NO MATERIAL', IDLE: 'READY' }[this.state], 12, 70);
-    c.fillStyle = '#1f3b53';
-    c.fillRect(12, 92, 232, 14);
+    c.fillRect(0, 46, 512, 5);
+    text({ RUN: '自动运行', LOADING: '机器人上下料', TOOL: '自动换刀', WAIT: '等待来料', IDLE: '就绪' }[this.state], 16, 96, '700 34px "Microsoft YaHei"', color);
+    const ax = [['X', Math.sin(progress * 40) * 80], ['Y', Math.cos(progress * 31) * 60], ['Z', -progress * 42]];
+    ax.forEach(([n, v], i) => {
+      text(n, 16, 150 + i * 38, '700 28px Consolas', '#7fa3bb');
+      text(v.toFixed(3).padStart(9), 48, 150 + i * 38, '600 30px Consolas', '#e8f3fa');
+    });
+    text('S', 270, 150, '700 24px Consolas', '#7fa3bb');
+    text(this.state === 'RUN' ? '12000' : '0', 304, 150, '600 26px Consolas', '#e8f3fa');
+    text('F', 270, 188, '700 24px Consolas', '#7fa3bb');
+    text(this.state === 'RUN' ? '3200' : '0', 304, 188, '600 26px Consolas', '#e8f3fa');
+    text('件数', 270, 226, '600 22px "Microsoft YaHei"', '#7fa3bb');
+    text(String(this.parts), 330, 227, '600 26px Consolas', '#e8f3fa');
+    c.fillStyle = '#1d3140';
+    c.fillRect(16, 268, 480, 20);
     c.fillStyle = color;
-    c.fillRect(12, 92, 232 * progress, 14);
-    c.fillStyle = '#cfe7f7';
-    c.font = '18px Consolas, monospace';
-    c.fillText(`PARTS ${String(this.parts).padStart(5, '0')}`, 12, 135);
+    c.fillRect(16, 268, 480 * progress, 20);
     this.screenTex.needsUpdate = true;
   }
 
@@ -227,41 +133,64 @@ export class Workcell {
     const b = new Batcher();
     const x0 = cx(c0 - 0.72), x1 = cx(c0 + 2.72);
     const zN = cz(CELL_ROWS.portRow) - CELL / 2 + 0.08, zS = this.zFront - 0.02;
-    const H = 2.0;
-    const panel = (ax, az, bx, bz) => {
+    const FH = 2.0;
+    const Y = P.safetyYellow, K = P.black;
+    // 立柱 + 黑色框焊接网片
+    const run = (ax, az, bx, bz, posts = [1, 1]) => {
       const len = Math.hypot(bx - ax, bz - az);
       const yaw = Math.atan2(bx - ax, bz - az);
-      const n = Math.max(1, Math.round(len / 1.3));
-      for (let i = 0; i <= n; i++) {
-        const t = i / n;
-        const px = ax + (bx - ax) * t, pz = az + (bz - az) * t;
-        b.box(M.safetyYellow, 0.06, H, 0.06, px, H / 2, pz);
-        b.box(M.steelDark, 0.16, 0.01, 0.16, px, 0.005, pz);
-      }
-      const mx = (ax + bx) / 2, mz = (az + bz) / 2;
-      const m = new THREE.Matrix4().compose(
-        new THREE.Vector3(mx, 0.12 + (H - 0.2) / 2, mz),
-        new THREE.Quaternion().setFromEuler(new THREE.Euler(0, yaw + Math.PI / 2, 0)),
-        new THREE.Vector3(1, 1, 1),
-      );
-      b.add(tiledPlane(len - 0.06, H - 0.2), M.fenceMesh, m, { cast: false });
-      b.box(M.safetyYellow, 0.04, 0.04, len, mx, H - 0.02, mz, yaw);
+      const n = Math.max(1, Math.round(len / 1.25));
+      b.at(ax, 0, az, yaw, () => {
+        for (let i = 0; i <= n; i++) {
+          if ((i === 0 && !posts[0]) || (i === n && !posts[1])) continue;
+          const z = (i / n) * len;
+          b.box(Y, 0.06, FH, 0.06, 0, FH / 2, z, 0, { c: 0.006 });
+          b.box(K, 0.064, 0.02, 0.064, 0, FH + 0.008, z, 0, { c: 0.004 });
+          b.box(Y, 0.15, 0.012, 0.15, 0, 0.006, z, 0, { c: 0.003 });
+          for (const s of [-1, 1]) b.bolt(P.galv, s * 0.052, 0.016, z + s * 0.052, 'y', 0.011);
+        }
+        for (let i = 0; i < n; i++) {
+          const za = (i / n) * len + 0.045, zb = ((i + 1) / n) * len - 0.045, zc = (za + zb) / 2, L = zb - za;
+          for (const y of [0.15, FH - 0.06]) b.box(K, 0.022, 0.022, L, 0, y, zc, 0, { c: 0.003 });
+          for (const z of [za, zb]) b.box(K, 0.022, FH - 0.21, 0.022, 0, 0.15 + (FH - 0.21) / 2, z, 0, { c: 0.003 });
+          b.add(tiledPlane(L, FH - 0.21, 0.24), M.fenceMesh, new THREE.Matrix4().makeRotationY(Math.PI / 2).setPosition(0, 0.15 + (FH - 0.21) / 2, zc), { cast: false });
+          for (const z of [za + 0.02, zb - 0.02]) for (const y of [0.4, 1.6]) b.box(P.steelGrey, 0.05, 0.03, 0.05, 0, y, z, 0, { cast: false });
+        }
+      });
     };
-    panel(x0, zN, x0, zS);
-    panel(x1, zN, x1, zS);
-    // 北侧：分三段，给两条辊道留口（口部装安全光幕）
+    run(x0, zN, x0, zS);
+    run(x1, zN, x1, zS);
+    // 北侧：给两条辊道留口，口部立柱装安全光幕与静音灯
     const lanesX = [cx(c0), cx(c0 + 2)];
-    const gap = 0.58;
-    panel(x0, zN, lanesX[0] - gap, zN);
-    panel(lanesX[0] + gap, zN, lanesX[1] - gap, zN);
-    panel(lanesX[1] + gap, zN, x1, zN);
+    const gap = 0.6;
+    run(x0, zN, lanesX[0] - gap, zN, [0, 0]);
+    run(lanesX[0] + gap, zN, lanesX[1] - gap, zN, [0, 0]);
+    run(lanesX[1] + gap, zN, x1, zN, [0, 0]);
     for (const lx of lanesX) {
       for (const s of [-1, 1]) {
-        b.box(M.safetyYellow, 0.07, 1.6, 0.07, lx + s * gap, 0.8, zN);
-        b.box(M.plasticBlack, 0.03, 1.3, 0.03, lx + s * (gap - 0.05), 0.95, zN);
+        const x = lx + s * gap;
+        b.box(Y, 0.08, FH, 0.08, x, FH / 2, zN, 0, { c: 0.008 });
+        b.box(Y, 0.17, 0.012, 0.17, x, 0.006, zN, 0, { c: 0.003 });
+        b.box(P.safetyYellow, 0.04, 1.05, 0.05, x - s * 0.055, 1.32, zN - 0.02, 0, { c: 0.008 });
+        b.box(P.glossBlack, 0.006, 0.98, 0.026, x - s * 0.076, 1.32, zN - 0.02, 0, { c: 0.002, cast: false });
+        b.box(P.glowBlue, 0.004, 0.02, 0.02, x - s * 0.078, 1.79, zN - 0.02, 0, { c: 0, cast: false });
       }
+      b.box(Y, gap * 2, 0.08, 0.06, lx, FH - 0.04, zN, 0, { c: 0.006 });
+      const cur = new THREE.Mesh(new THREE.PlaneGeometry(gap * 2 - 0.14, 0.98), M.curtain);
+      cur.position.set(lx, 1.32, zN - 0.02);
+      scene.add(cur);
     }
+    // 围栏门锁、确认按钮盒
+    b.box(P.anthracite, 0.12, 0.2, 0.09, (lanesX[0] + lanesX[1]) / 2, 1.25, zN - 0.05, 0, { c: 0.01 });
+    for (const [i, p] of [P.green, P.blue, P.red].entries()) b.cyl(p, 0.013, 0.014, (lanesX[0] + lanesX[1]) / 2, 1.31 - i * 0.05, zN - 0.1, 'z', 14);
     b.flush(scene);
+
+    // 警示牌
+    const warn = signMesh([{ t: '⚠ 机器人作业区', size: 50, color: '#17191b' }, { t: '运行中禁止进入', size: 38, color: '#17191b', weight: 600 }],
+      0.62, 0.26, { w: 512, bg: '#f2b705' });
+    warn.position.set((lanesX[0] + lanesX[1]) / 2, 1.66, zN - 0.02);
+    warn.rotation.y = Math.PI;
+    scene.add(warn);
   }
 
   // ---------------------------------------------------------------- 辊道（站台）

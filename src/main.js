@@ -1,10 +1,13 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { FLEET_SIZE, COLORS, CHARGER_COLS, PARKING, WORKCELLS } from './config.js';
 import { Grid } from './core/grid.js';
+import { Stage } from './core/stage.js';
 import { Events } from './wms/events.js';
-import { buildBuilding, updateWallCutaway } from './world/building.js';
+import { buildBuilding, updateWallCutaway, frameCut } from './world/building.js';
+import { buildFloor } from './world/floor.js';
+import { updateCrew } from './world/props.js';
+import { LoadPool } from './world/load.js';
 import { ASRSSystem } from './world/asrs.js';
 import { Workcell } from './world/workcell.js';
 import { Docks } from './world/docks.js';
@@ -12,45 +15,20 @@ import { Robot } from './fleet/robot.js';
 import { FleetManager } from './wms/fleetManager.js';
 import { Heatmap } from './ui/heatmap.js';
 import { HUD } from './ui/hud.js';
+import { Tour } from './ui/tour.js';
 
 // ---------------------------------------------------------------- 渲染
 const canvas = document.getElementById('app');
-const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
-renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
-renderer.setSize(window.innerWidth, window.innerHeight);
-renderer.shadowMap.enabled = true;
-renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-renderer.toneMapping = THREE.ACESFilmicToneMapping;
-renderer.toneMappingExposure = 1.0;
-
 const scene = new THREE.Scene();
-scene.background = new THREE.Color(0x0f141a);
-scene.fog = new THREE.Fog(0x0f141a, 110, 220);
-const pmrem = new THREE.PMREMGenerator(renderer);
-scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
-scene.environmentIntensity = 0.55;
-
-const camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 400);
+const camera = new THREE.PerspectiveCamera(38, window.innerWidth / Math.max(1, window.innerHeight), 0.25, 700);
+const stage = new Stage(canvas, scene, camera);
+const renderer = stage.renderer;
 const controls = new OrbitControls(camera, renderer.domElement);
 controls.enableDamping = true;
 controls.dampingFactor = 0.08;
-controls.maxPolarAngle = 1.48;
-controls.minDistance = 3;
-controls.maxDistance = 140;
-
-// 灯光：天空漫射 + 主光（阴影）+ 室内补光
-scene.add(new THREE.HemisphereLight(0xe8f0ff, 0x30363d, 0.9));
-const sun = new THREE.DirectionalLight(0xfff1dc, 2.2);
-sun.position.set(28, 48, 22);
-sun.castShadow = true;
-sun.shadow.mapSize.set(4096, 4096);
-Object.assign(sun.shadow.camera, { left: -48, right: 48, top: 36, bottom: -36, near: 5, far: 140 });
-sun.shadow.bias = -0.0003;
-sun.shadow.normalBias = 0.02;
-scene.add(sun);
-const fill = new THREE.DirectionalLight(0xbfd8ff, 0.5);
-fill.position.set(-30, 25, -20);
-scene.add(fill);
+controls.maxPolarAngle = 1.53;
+controls.minDistance = 1.6;
+controls.maxDistance = 130;
 
 // ---------------------------------------------------------------- 仿真世界
 const events = new Events();
@@ -68,15 +46,19 @@ for (let i = 0; i < FLEET_SIZE; i++) {
 }
 const fleet = new FleetManager({ grid, scene, robots, asrs, cells, docks, chargers, parking, events });
 const heatmap = new Heatmap(scene, grid);
+buildFloor(scene, grid);
+walls.push(frameCut());
+const loadPool = new LoadPool(scene);
 events.log('sys', `系统启动：${FLEET_SIZE} 台 AMR，${asrs.capacity} 个货位，${cells.length} 个加工单元`, 'ok');
 
 // ---------------------------------------------------------------- 视角
 const VIEWS = {
-  overview: { pos: [34, 40, 46], target: [0, 0, 2] },
-  asrs: { pos: [10, 16, 6], target: [-1, 3, -10] },
-  cells: { pos: [4, 13, 30], target: [-4, 0, 9] },
-  docks: { pos: [-50, 24, 26], target: [-26, 0, 5] },
-  top: { pos: [0, 70, 0.01], target: [0, 0, 0] },
+  overview: { pos: [36, 38, 50], target: [1, 0, 1.5] },
+  asrs: { pos: [13, 9.5, 11], target: [-3, 3.2, -8] },
+  cells: { pos: [2.5, 6.4, -2.5], target: [-7.5, 0.9, 10.5] },
+  docks: { pos: [-15.5, 7.5, 17], target: [-29, 1.2, 4.5] },
+  office: { pos: [6, 13, 3.5], target: [20, 4, -11.5] },
+  top: { pos: [0, 66, 0.01], target: [0, 0, 0] },
 };
 let camAnim = null;
 let follow = null;
@@ -92,7 +74,7 @@ function setView(name) {
 }
 camera.position.set(...VIEWS.overview.pos);
 controls.target.set(...VIEWS.overview.target);
-if (window.innerWidth < 900) camera.position.set(44, 62, 70);
+if (window.innerWidth < 900) camera.position.set(52, 66, 84);
 
 // ---------------------------------------------------------------- UI
 let paused = false;
@@ -129,7 +111,7 @@ window.addEventListener('keydown', (e) => {
   if (e.code === 'Space' && e.target.tagName !== 'INPUT') {
     e.preventDefault();
     togglePause();
-  } else if (e.code === 'Escape') select(null);
+  } else if (e.code === 'Escape') { if (tour.on) tour.stop(); else select(null); }
 });
 document.querySelectorAll('#speeds button').forEach((b) => b.addEventListener('click', () => {
   simSpeed = Number(b.dataset.speed);
@@ -150,13 +132,19 @@ bind('t-path', (v) => robots.forEach((r) => { r.showPath = v; }));
 bind('t-claim', (v) => { fleet.showClaims = v; });
 bind('t-field', (v) => robots.forEach((r) => { r.showField = v; }));
 bind('t-heat', (v) => { heatmap.visible = v; });
-bind('t-cut', (v) => {
-  cutaway = v;
-  if (!v) {
-    for (const k of ['north', 'south', 'west', 'east']) walls[k].high.visible = true;
-    walls.roof.visible = true;
-  }
-});
+bind('t-cut', (v) => { cutaway = v; });
+
+// 光照时段、画质、漫游
+const seg = (id, key, fn) => document.querySelectorAll(`#${id} button`).forEach((b) => b.addEventListener('click', () => {
+  fn(b.dataset[key]);
+  markSeg(id, key, b.dataset[key]);
+}));
+const markSeg = (id, key, v) => document.querySelectorAll(`#${id} button`).forEach((x) => x.classList.toggle('on', x.dataset[key] === v));
+let autoQuality = !new URLSearchParams(location.search).has('q');
+seg('modes', 'mode', (m) => stage.setMode(m));
+seg('quality', 'q', (q) => { autoQuality = false; stage.setQuality(q); });
+const tour = new Tour({ camera, controls, robots, cells, docks, asrs, onStart: () => { select(null); follow = null; camAnim = null; } });
+document.getElementById('btn-tour').addEventListener('click', () => tour.toggle());
 
 // 点选机器人
 const ray = new THREE.Raycaster();
@@ -167,6 +155,7 @@ canvas.addEventListener('pointerup', (e) => {
   if (!downAt || Math.hypot(e.clientX - downAt[0], e.clientY - downAt[1]) > 5) return;
   ndc.set((e.clientX / window.innerWidth) * 2 - 1, -(e.clientY / window.innerHeight) * 2 + 1);
   ray.setFromCamera(ndc, camera);
+  ray.layers.enableAll();
   const hits = ray.intersectObjects(robots.map((r) => r.group), true);
   if (hits.length) {
     let o = hits[0].object;
@@ -174,14 +163,11 @@ canvas.addEventListener('pointerup', (e) => {
     if (o) select(o.userData.robot);
   }
 });
-controls.addEventListener('start', () => { camAnim = null; });
+controls.addEventListener('start', () => { camAnim = null; tour.stop(); });
 
 function fitViewport() {
-  camera.aspect = window.innerWidth / Math.max(window.innerHeight, 1);
-  camera.updateProjectionMatrix();
-  renderer.setSize(window.innerWidth, window.innerHeight);
+  stage.resize();
 }
-window.addEventListener('resize', fitViewport);
 
 // ---------------------------------------------------------------- 主循环
 const H = 1 / 30;
@@ -205,7 +191,8 @@ function tick() {
     lastH = window.innerHeight;
     fitViewport();
   }
-  const raw = Math.min(clock.getDelta(), 0.1);
+  const real = clock.getDelta();
+  const raw = Math.min(real, 0.1);
   if (!paused) {
     acc += raw * simSpeed;
     let n = 0;
@@ -219,8 +206,9 @@ function tick() {
   fleet.updateClaims();
   heatmap.update(raw);
 
-  // 相机：预设过渡 / 跟随
-  if (camAnim) {
+  // 相机：漫游 / 预设过渡 / 跟随
+  if (tour.on) tour.update(raw);
+  else if (camAnim) {
     camAnim.t = Math.min(1, camAnim.t + raw / 1.2);
     const k = 1 - Math.pow(1 - camAnim.t, 3);
     if (camAnim.follow) {
@@ -238,16 +226,39 @@ function tick() {
     controls.target.lerp(goal, Math.min(1, raw * 4));
     camera.position.copy(controls.target).add(followOffset);
   }
-  controls.update();
-  if (cutaway) updateWallCutaway(walls, camera);
+  if (!tour.on) controls.update();
+  updateWallCutaway(walls, camera, raw, cutaway);
+  if (!paused) updateCrew(raw);
+  stage.update(raw);
 
   uiTimer -= raw;
   if (uiTimer <= 0) {
     uiTimer = 0.25;
     hud.update(raw);
   }
-  renderer.render(scene, camera);
+  draw();
+  watchPerf(real);
 }
+function draw() {
+  scene.updateMatrixWorld();
+  loadPool.sync(scene, camera.position, { high: 11, mid: 7, low: 0 }[stage.quality]);
+  stage.render(controls.target);
+}
+// 连续掉帧时自动降一档画质
+let slow = 0, warm = 0;
+function watchPerf(dt) {
+  if (!autoQuality || document.hidden || (warm += dt) < 4 || dt > 0.5) return;
+  slow = dt > 1 / 27 ? slow + dt : Math.max(0, slow - dt * 2);
+  if (slow > 3) {
+    slow = 0;
+    warm = 0;
+    const next = { high: 'mid', mid: 'low' }[stage.quality];
+    if (next) { stage.setQuality(next); markSeg('quality', 'q', next); }
+  }
+}
+const q0 = new URLSearchParams(location.search).get('q');
+if (['high', 'mid', 'low'].includes(q0)) { stage.setQuality(q0); markSeg('quality', 'q', q0); }
+updateWallCutaway(walls, camera, -1, cutaway);
 renderer.setAnimationLoop(tick);
 document.getElementById('loading').style.opacity = 0;
 setTimeout(() => document.getElementById('loading').remove(), 500);
@@ -262,6 +273,16 @@ window.__sim = {
     for (let t = 0; t < seconds; t += H) stepSim(H);
     fleet.updateClaims();
     hud.update(0);
-    renderer.render(scene, camera);
+    draw();
+  },
+  stage, tour,
+  setCam(n) {
+    camAnim = null; follow = null;
+    camera.position.set(n[0], n[1], n[2]);
+    controls.target.set(n[3], n[4], n[5]);
+    camera.fov = n[6] || 38;
+    camera.updateProjectionMatrix();
+    controls.update();
+    updateWallCutaway(walls, camera, -1, cutaway);
   },
 };

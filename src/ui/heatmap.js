@@ -40,6 +40,7 @@ export class Heatmap {
     this.mesh.rotation.x = -Math.PI / 2;
     this.mesh.position.y = 0.03;
     this.mesh.renderOrder = 1;
+    this.mesh.layers.set(1);
     this.mesh.visible = false;
     scene.add(this.mesh);
     this.timer = 0;

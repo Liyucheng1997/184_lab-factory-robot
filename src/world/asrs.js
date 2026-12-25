@@ -2,10 +2,12 @@
 import * as THREE from 'three';
 import { ASRS, CELL, TRANSFER_H } from '../config.js';
 import { cx, cz } from '../core/grid.js';
-import { Batcher } from '../core/batcher.js';
+import { Batcher, bakeOnce, solid } from '../core/batcher.js';
+import { P } from '../core/paint.js';
+import { fillet, flatQuad, once, pipe, prism, revolve, rrect } from '../core/geo.js';
 import { M, lightMat, signMesh, tiledPlane } from '../core/materials.js';
 import { Proc, moveAxis, all } from '../core/proc.js';
-import { Conveyor, Accumulator } from './conveyor.js';
+import { Conveyor, Accumulator, gearMotor } from './conveyor.js';
 import { Load } from './load.js';
 
 const DEPTH = 1.0;        // 货架进深(立柱前后距)
@@ -58,66 +60,87 @@ export class ASRSSystem {
   // ---------------------------------------------------------------- 静态货架
   buildRacks(b) {
     const H = ASRS.rackH;
+    const noCast = { cast: false };
+    const post = fillet([[-0.045, -0.035], [0.045, -0.035], [0.045, 0.035], [0.024, 0.035], [0.024, 0.012], [-0.024, 0.012], [-0.024, 0.035], [-0.045, 0.035]], 0.005, 2);
+    const postGeo = prism(post, H, { bevel: 0 });
+    const hole = flatQuad(0.014, 0.026);
+    const beamGeo = prism(rrect(0.045, BEAM_H, 0.01, 2), CELL - 0.1, { bevel: 0.002 });
     const rackCols = [];
-    ASRS.aisles.forEach((ca, a) => {
-      rackCols.push({ col: ca - 1, aisle: a, side: -1 });
-      rackCols.push({ col: ca + 1, aisle: a, side: 1 });
-    });
+    ASRS.aisles.forEach((ca, a) => rackCols.push({ col: ca - 1, aisle: a, side: -1 }, { col: ca + 1, aisle: a, side: 1 }));
 
     for (const rc of rackCols) {
       const X = cx(rc.col);
-      // 立柱框架：每个货位边界一副
       for (let r = 0; r <= ASRS.bays; r++) {
         const z = cz(r) - CELL / 2;
         for (const sx of [-1, 1]) {
           const x = X + sx * DEPTH / 2;
-          b.box(M.rackBlue, 0.09, H, 0.075, x, H / 2, z);
-          b.box(M.steelDark, 0.16, 0.012, 0.14, x, 0.006, z); // 底板
+          // Ω 型冲孔立柱（开口朝货架内侧）
+          b.put(postGeo, P.rackBlue, x, H / 2, z, Math.PI / 2, 0, sx > 0 ? Math.PI / 2 : -Math.PI / 2);
+          for (let y = 0.25; y < H - 0.1; y += 0.15) for (const dz of [-0.022, 0.022]) b.put(hole, P.steelDark, x + sx * 0.0362, y, z + dz, 0, 0, -sx * Math.PI / 2, noCast);
+          b.box(P.steelGrey, 0.15, 0.012, 0.13, x, 0.006, z, 0, { c: 0.003 });
+          b.bolt(P.galv, x + 0.055, 0.016, z - 0.045, 'y', 0.01);
+          b.bolt(P.galv, x - 0.055, 0.016, z + 0.045, 'y', 0.01);
         }
-        // 框架斜撑（Z 字形）
-        let y = 0.15, s = 1;
+        // 框架 C 型撑：水平 + Z 字斜撑
+        let y = 0.18, s = 1;
         while (y < H - 0.6) {
-          const y2 = Math.min(y + 1.05, H - 0.15);
-          b.beam(M.rackBlue,
-            new THREE.Vector3(X - s * (DEPTH / 2 - 0.05), y, z),
-            new THREE.Vector3(X + s * (DEPTH / 2 - 0.05), y2, z), 0.035);
+          const y2 = Math.min(y + 1.1, H - 0.15);
+          b.beam(P.rackBlue, [X - s * (DEPTH / 2 - 0.05), y, z], [X + s * (DEPTH / 2 - 0.05), y2, z], 0.03, 0.036);
           y = y2;
           s = -s;
         }
-        b.box(M.rackBlue, DEPTH, 0.04, 0.04, X, 0.12, z);
-        b.box(M.rackBlue, DEPTH, 0.04, 0.04, X, H - 0.1, z);
+        for (const yy of [0.14, H - 0.12]) b.box(P.rackBlue, DEPTH - 0.06, 0.036, 0.03, X, yy, z);
       }
-      // 横梁 + 托盘支撑
       for (let r = 0; r < ASRS.bays; r++) {
         const zc = cz(r);
         for (let l = 0; l < ASRS.levels; l++) {
           const y = levelY(l) - BEAM_H / 2;
           for (const sx of [-1, 1]) {
-            b.box(M.rackOrange, 0.05, BEAM_H, CELL - 0.08, X + sx * (DEPTH / 2 - 0.035), y, zc);
+            const x = X + sx * (DEPTH / 2 - 0.02);
+            b.put(beamGeo, P.rackOrange, x, y, zc);
+            // 挂片
+            for (const sz of [-1, 1]) b.box(P.rackOrange, 0.012, 0.2, 0.05, x + sx * 0.024, y - 0.015, zc + sz * (CELL / 2 - 0.065), 0, { c: 0.002, cast: false });
           }
-          for (const sz of [-0.3, 0.3]) {
-            b.box(M.galv, DEPTH - 0.06, 0.035, 0.05, X, levelY(l) - 0.018, zc + sz);
-          }
-        }
-        // 货位标签（条码标签，白底）
-        for (let l = 0; l < ASRS.levels; l++) {
-          b.box(M.paintWhite, 0.005, 0.05, 0.12, X - rc.side * (DEPTH / 2 - 0.005), levelY(l) - 0.06, zc + 0.35,
-            0, { cast: false });
+          for (const sz of [-0.33, 0, 0.33]) b.box(P.galv, DEPTH - 0.08, 0.03, 0.055, X, levelY(l) - 0.017, zc + sz, 0, { c: 0.003 });
+          // 货位条码标签
+          b.box(P.white, 0.004, 0.05, 0.13, X - rc.side * (DEPTH / 2 + 0.004), y, zc + 0.3, 0, { c: 0, cast: false });
+          for (let k = 0; k < 5; k++) b.box(P.black, 0.005, 0.028, 0.004 + (k % 3) * 0.003, X - rc.side * (DEPTH / 2 + 0.0045), y - 0.004, zc + 0.262 + k * 0.018, 0, { c: 0, cast: false });
         }
       }
-      // 端部防撞护栏（巷道口立柱保护）
+      // 端部防撞护脚（弧形钢板）
       const zEnd = cz(ASRS.bays) - CELL / 2;
-      b.box(M.safetyYellow, 0.22, 0.4, 0.2, X - rc.side * DEPTH / 2, 0.2, zEnd + 0.12);
+      for (const sx of [-1, 1]) {
+        b.plan(P.safetyYellow, fillet([[X + sx * 0.5 - 0.09, zEnd + 0.03], [X + sx * 0.5 - 0.09, zEnd + 0.13], [X + sx * 0.5 + 0.09, zEnd + 0.13], [X + sx * 0.5 + 0.09, zEnd + 0.03], [X + sx * 0.5 + 0.07, zEnd + 0.03], [X + sx * 0.5 + 0.07, zEnd + 0.11], [X + sx * 0.5 - 0.07, zEnd + 0.11], [X + sx * 0.5 - 0.07, zEnd + 0.03]], 0.012, 3), 0.01, 0.42, { bevel: 0.004 });
+        b.box(P.black, 0.183, 0.05, 0.104, X + sx * 0.5, 0.3, zEnd + 0.081, 0, { c: 0.01, cast: false });
+      }
+      // 端架封板（巷道编号大牌挂在此处）
+      b.box(P.rackBlue, DEPTH + 0.06, 1.7, 0.03, X, H - 1.35, zEnd + 0.06, 0, { c: 0.008 });
+      // 背拉斜撑
+      for (let r = 1; r < ASRS.bays; r += 4) {
+        const xb = X + rc.side * (DEPTH / 2 + 0.045);
+        for (let l = 0; l < ASRS.levels; l += 2) b.rod(P.galv, [xb, levelY(l), cz(r) - CELL / 2], [xb, Math.min(H - 0.2, levelY(l + 2)), cz(r + 1) - CELL / 2], 0.008, 6);
+      }
     }
 
-    // 巷道顶部连接梁 + 喷淋主管
+    // 巷道顶部门架梁 + 喷淋主管/支管/喷头 + 火灾探测吸气管
     ASRS.aisles.forEach((ca) => {
       const X = cx(ca);
-      for (let r = 0; r <= ASRS.bays; r += 3) {
-        b.box(M.rackBlue, CELL * 2 - DEPTH + 0.1, 0.1, 0.08, X, H - 0.05, cz(r) - CELL / 2);
+      for (let r = 0; r <= ASRS.bays; r += 2) {
+        b.box(P.rackBlue, CELL * 2 + DEPTH, 0.1, 0.07, X, H + 0.02, cz(r) - CELL / 2, 0, { c: 0.006 });
       }
-      b.cyl(M.red, 0.05, ASRS.bays * CELL, X - CELL, H + 0.25, cz(ASRS.bays / 2 - 0.5), 'z', 10, { cast: false });
+      for (const sx of [-1, 1]) {
+        const px = X + sx * CELL;
+        b.rod(P.pipeRed, [px, H + 0.24, cz(0) - CELL / 2], [px, H + 0.24, cz(ASRS.bays) - CELL / 2], 0.04, 12);
+        for (let r = 0; r < ASRS.bays; r += 2) {
+          b.cyl(P.pipeRed, 0.052, 0.05, px, H + 0.24, cz(r), 'z', 12);
+          b.cyl(P.brass, 0.014, 0.09, px, H + 0.17, cz(r), 'y', 8);
+        }
+      }
     });
+    const xa = cx(ASRS.colMin), xb = cx(ASRS.colMax), zb = cz(0) - CELL / 2 + 0.08;
+    b.put(pipe([[xa - 0.9, 0.2, zb], [xa - 0.9, H + 0.24, zb], [xb, H + 0.24, zb]], 0.06, { bend: 0.16, radial: 14 }), P.pipeRed);
+    b.cyl(P.red, 0.11, 0.1, xa - 0.9, 1.2, zb + 0.16, 'z', 22);
+    b.cyl(P.pipeRed, 0.09, 0.2, xa - 0.9, 1.2, zb, 'y', 18);
   }
 
   buildRails(b) {
@@ -126,27 +149,49 @@ export class ASRSSystem {
       const X = cx(ca);
       const z0 = cz(0) - CELL / 2 + 0.05, z1 = cz(ASRS.portRows[0]) + CELL / 2;
       const L = z1 - z0, zc = (z0 + z1) / 2;
-      // 地轨 + 轨道基座
-      b.box(M.steelDark, 0.3, 0.04, L, X, 0.02, zc);
-      b.box(M.galv, 0.07, 0.09, L, X, 0.085, zc);
-      // 天轨
-      b.box(M.galv, 0.1, 0.12, L, X, H + 0.06, zc);
-      // 端部缓冲器
-      b.box(M.safetyYellow, 0.32, 0.3, 0.12, X, 0.25, z0 + 0.06);
-      b.box(M.safetyYellow, 0.32, 0.3, 0.12, X, 0.25, z1 - 0.06);
-      // 巷道口安全门（网片）
-      const zf = cz(ASRS.portRows[1]) + CELL / 2 - 0.05;
-      b.box(M.safetyYellow, 0.06, 2.0, 0.06, X - CELL / 2 + 0.06, 1.0, zf);
-      b.box(M.safetyYellow, 0.06, 2.0, 0.06, X + CELL / 2 - 0.06, 1.0, zf);
-      b.box(M.safetyYellow, CELL - 0.12, 0.05, 0.05, X, 2.0, zf);
-      b.box(M.safetyYellow, CELL - 0.12, 0.05, 0.05, X, 0.15, zf);
-      b.add(tiledPlane(CELL - 0.18, 1.8), M.fenceMesh,
-        new THREE.Matrix4().makeTranslation(X, 1.07, zf), { cast: false });
-      // 巷道口与站台之间的通道两侧也用网片封闭
-      for (const s of [-1, 1]) {
-        const xs = X + s * (CELL / 2 - 0.03);
-        b.box(M.safetyYellow, 0.05, 2.0, 0.05, xs, 1.0, cz(ASRS.portRows[0]) - CELL / 2);
+      // 地轨：轨底 + 腹板 + 轨头，扣件等距
+      b.box(P.steelDark, 0.26, 0.02, L, X, 0.01, zc);
+      b.box(P.steelGrey, 0.02, 0.08, L, X, 0.055, zc);
+      b.box(P.chrome, 0.06, 0.03, L, X, 0.115, zc, 0, { c: 0.006 });
+      for (let z = z0 + 0.3; z < z1; z += 0.6) for (const s of [-1, 1]) {
+        b.box(P.steelGrey, 0.05, 0.022, 0.07, X + s * 0.07, 0.03, z, 0, { cast: false });
+        b.bolt(P.galv, X + s * 0.075, 0.046, z, 'y', 0.012);
       }
+      // 滑触线
+      b.box(P.safetyYellow, 0.04, 0.05, L, X - CELL / 2 + 0.2, 0.2, zc, 0, { c: 0.008 });
+      // 天轨（工字钢）
+      b.box(P.steelGrey, 0.1, 0.014, L, X, H + 0.13, zc);
+      b.box(P.steelGrey, 0.014, 0.12, L, X, H + 0.07, zc);
+      // 端部液压缓冲器
+      for (const [z, d] of [[z0 + 0.05, 1], [z1 - 0.05, -1]]) {
+        b.box(P.safetyYellow, 0.3, 0.42, 0.1, X, 0.22, z, 0, { c: 0.012 });
+        b.cyl(P.chrome, 0.03, 0.16, X, 0.3, z + d * 0.12, 'z', 14);
+        b.cyl(P.rubber, 0.055, 0.05, X, 0.3, z + d * 0.22, 'z', 18);
+      }
+      // 巷道口安全门
+      const zf = cz(ASRS.portRows[1]) + CELL / 2 - 0.05;
+      for (const s of [-1, 1]) {
+        b.box(P.safetyYellow, 0.07, 2.1, 0.07, X + s * (CELL / 2 - 0.06), 1.05, zf, 0, { c: 0.008 });
+        b.box(P.safetyYellow, 0.16, 0.012, 0.16, X + s * (CELL / 2 - 0.06), 0.006, zf);
+        b.box(P.black, 0.024, 1.8, 0.024, X + s * (CELL / 2 - 0.13), 1.1, zf);
+        b.box(P.safetyYellow, 0.06, 2.1, 0.06, X + s * (CELL / 2 - 0.03), 1.05, cz(ASRS.portRows[0]) - CELL / 2, 0, { c: 0.006 });
+      }
+      b.box(P.safetyYellow, CELL - 0.05, 0.07, 0.07, X, 2.12, zf, 0, { c: 0.008 });
+      for (const y of [0.2, 1.1, 2.0]) b.box(P.black, CELL - 0.26, 0.024, 0.024, X, y, zf);
+      b.add(tiledPlane(CELL - 0.28, 1.8, 0.24), M.fenceMesh, new THREE.Matrix4().makeTranslation(X, 1.1, zf), { cast: false });
+      b.box(P.anthracite, 0.09, 0.16, 0.06, X + CELL / 2 - 0.13, 1.15, zf + 0.05, 0, { c: 0.01 });
+      b.cyl(P.red, 0.018, 0.02, X + CELL / 2 - 0.13, 1.19, zf + 0.09, 'z', 14);
+      b.cyl(P.glowBlue, 0.01, 0.01, X + CELL / 2 - 0.13, 1.12, zf + 0.085, 'z', 10);
+    }
+    // 巷道电控柜（货架西侧靠墙）
+    for (let i = 0; i < 4; i++) {
+      const x = cx(ASRS.colMax) + 1.15, z = cz(1.2 + i * 0.72);
+      b.box(P.lightGrey, 0.5, 2.0, 0.86, x, 1.1, z, 0, { c: 0.01 });
+      b.box(P.anthracite, 0.52, 0.1, 0.88, x, 0.05, z);
+      b.box(P.white, 0.012, 1.86, 0.8, x + 0.25, 1.12, z, 0, { c: 0.004 });
+      b.box(P.black, 0.03, 0.18, 0.03, x + 0.265, 1.15, z + 0.3, 0, { c: 0.006 });
+      b.box(P.glossBlack, 0.01, 0.2, 0.32, x + 0.257, 1.62, z, 0, { c: 0.003 });
+      for (let k = 0; k < 3; k++) b.cyl([P.green, P.safetyYellow, P.red][k], 0.014, 0.014, x + 0.262, 1.42, z - 0.1 + k * 0.08, 'x', 12);
     }
   }
 
@@ -188,11 +233,16 @@ export class ASRSSystem {
     this.inPorts.push(inPort);
     this.outPorts.push(outPort);
 
-    // 站台信号灯与巷道标牌
-    const sign = signMesh([`AISLE ${a + 1}`, { text: `巷道 ${a + 1}`, font: 'bold 44px "Microsoft YaHei"', color: '#ffd54f' }],
-      1.1, 0.5, { w: 256, h: 116, bg: '#14304f' });
-    sign.position.set(cx(ca), 2.3, cz(ASRS.portRows[1]) + CELL / 2 - 0.02);
+    // 巷道口标牌 + 端架大号编号
+    const sign = signMesh([{ t: `巷道 ${a + 1}`, size: 84, weight: 800 }, { t: `AISLE ${a + 1}`, size: 44, color: '#ffc233' }],
+      1.1, 0.46, { w: 384, bg: '#10294a', bar: '#e85f10' });
+    sign.position.set(cx(ca), 2.42, cz(ASRS.portRows[1]) + CELL / 2 - 0.02);
     scene.add(sign);
+    for (const s of [-1, 1]) {
+      const no = signMesh([{ t: `${a + 1}${s < 0 ? 'L' : 'R'}`, size: 210, weight: 800 }], 0.86, 1.2, { w: 256, bg: '#144a94' });
+      no.position.set(cx(ca + s), ASRS.rackH - 1.35, cz(ASRS.bays) - CELL / 2 + 0.0785);
+      scene.add(no);
+    }
   }
 
   // ---------------------------------------------------------------- 库存
@@ -298,70 +348,96 @@ class StackerCrane {
     const H = ASRS.rackH;
     const g = new THREE.Group();
     this.group = g;
-    const b = new Batcher();
-    // 下横梁（行走机构）
-    b.box(M.craneOrange, 0.42, 0.34, 1.9, 0, 0.32, 0.25);
-    for (const z of [-0.55, 1.05]) {
-      b.box(M.steelDark, 0.3, 0.28, 0.32, 0, 0.2, z);    // 轮箱
-      b.cyl(M.steelGrey, 0.13, 0.12, 0, 0.16, z, 'x', 18);
-    }
-    b.box(M.rubber, 0.25, 0.18, 0.08, 0, 0.3, -0.72);   // 缓冲块
-    b.box(M.rubber, 0.25, 0.18, 0.08, 0, 0.3, 1.22);
-    b.box(M.steelGrey, 0.2, 0.22, 0.32, 0.22, 0.38, 1.05); // 行走电机
-    b.cyl(M.steelGrey, 0.09, 0.3, 0.25, 0.38, 0.8, 'z', 14);
-    // 立柱（箱形截面 + 齿条/导轨）
-    const mH = H - 0.45;
-    b.box(M.craneOrange, 0.34, mH, 0.4, 0, 0.45 + mH / 2, 0.62);
-    b.box(M.galv, 0.05, mH - 0.3, 0.05, 0, 0.6 + mH / 2, 0.4);
-    b.box(M.steelDark, 0.36, 0.02, 0.42, 0, 0.45 + mH * 0.33, 0.62);
-    b.box(M.steelDark, 0.36, 0.02, 0.42, 0, 0.45 + mH * 0.66, 0.62);
-    // 维修爬梯
-    for (const sx of [-1, 1]) b.box(M.safetyYellow, 0.025, mH - 0.4, 0.025, sx * 0.17, 0.65 + mH / 2, 0.86);
-    for (let y = 0.8; y < mH; y += 0.3) b.box(M.safetyYellow, 0.32, 0.02, 0.02, 0, y, 0.86);
-    // 上横梁 + 导向轮
-    b.box(M.craneOrange, 0.28, 0.18, 0.9, 0, H - 0.1, 0.45);
-    for (const sx of [-1, 1]) b.cyl(M.rubber, 0.06, 0.05, sx * 0.09, H + 0.02, 0.45, 'y', 12);
-    // 电控柜
-    b.box(M.paintGrey, 0.4, 1.3, 0.38, 0, 1.25, 1.12);
-    b.box(M.steelDark, 0.41, 0.03, 0.39, 0, 1.92, 1.12);
-    b.box(M.plasticBlack, 0.02, 0.18, 0.12, 0.21, 1.4, 1.12);
-    // 激光测距反射 + 数据光通讯
-    b.box(M.paintWhite, 0.18, 0.18, 0.06, 0, 0.62, -0.7);
-    b.flush(g);
+    solid(bakeOnce('crane', (b) => {
+      const Y = P.craneYellow, D = P.steelDark;
+      // ---- 下横梁：箱形梁 + 两端轮箱 ----
+      b.side(Y, fillet([[-0.68, 0.2], [1.2, 0.2], [1.2, 0.46], [0.95, 0.52], [-0.45, 0.42], [-0.68, 0.36]], 0.03, 4), 0, 0.26, { bevel: 0.012 });
+      for (const z of [-0.5, 1.0]) {
+        for (const s of [-1, 1]) b.side(D, fillet([[z - 0.2, 0.12], [z + 0.2, 0.12], [z + 0.17, 0.42], [z - 0.17, 0.42]], 0.03, 4), s * 0.12, 0.05, { bevel: 0.008 });
+        b.cyl(P.chrome, 0.125, 0.09, 0, 0.255, z, 'x', 30, { c: 0.012 });
+        for (const s of [-1, 1]) { b.cyl(P.steelGrey, 0.055, 0.02, s * 0.152, 0.255, z, 'x', 20); b.cyl(P.rubber, 0.03, 0.03, s * 0.05, 0.13, z + 0.24, 'y', 12); }
+      }
+      for (const [z, d] of [[-0.72, -1], [1.24, 1]]) { b.cyl(P.steelGrey, 0.03, 0.08, 0, 0.3, z, 'z', 14); b.cyl(P.rubber, 0.055, 0.05, 0, 0.3, z + d * 0.05, 'z', 18); }
+      // 行走减速电机
+      gearMotor(b, 0.26, 0.26, 1.0, -1);
+      // ---- 立柱：箱形截面、拼接法兰、导轨、齿条 ----
+      const m0 = 0.5, mH = H - 0.62;
+      b.box(Y, 0.3, mH, 0.36, 0, m0 + mH / 2, 0.64, 0, { c: 0.02 });
+      b.side(Y, fillet([[0.36, 0.46], [1.05, 0.46], [0.84, 0.95, 0.1], [0.44, 0.95, 0.1]], 0.02, 5), 0, 0.2, { bevel: 0.01 });
+      for (const s of [-1, 1]) b.box(P.chrome, 0.03, mH - 0.2, 0.05, s * 0.12, m0 + mH / 2, 0.448, 0, { c: 0.005 });
+      for (let i = 0; i < 40; i++) b.box(P.steelGrey, 0.05, 0.03, 0.018, 0, 0.7 + i * ((mH - 0.5) / 40), 0.452, 0, { c: 0.004, cast: false });
+      for (const f of [0.34, 0.67]) {
+        b.box(Y, 0.4, 0.05, 0.46, 0, m0 + mH * f, 0.64, 0, { c: 0.008 });
+        for (const s of [-1, 1]) for (const z of [0.46, 0.64, 0.82]) b.bolt(P.galv, s * 0.176, m0 + mH * f + 0.03, z, 'y', 0.012);
+      }
+      // 钢丝绳 + 顶部滑轮组 + 卷扬
+      for (const s of [-1, 1]) b.rod(P.steelDark, [s * 0.05, 0.9, 0.405], [s * 0.05, H - 0.2, 0.405], 0.006, 6);
+      b.cyl(D, 0.13, 0.05, 0.04, H - 0.18, 0.5, 'x', 28);
+      b.cyl(P.steelGrey, 0.1, 0.3, 0, 0.72, 0.98, 'x', 26);
+      gearMotor(b, 0.23, 0.72, 0.98, -1);
+      // 爬梯 + 护笼
+      for (const s of [-1, 1]) b.box(P.safetyYellow, 0.025, mH - 0.2, 0.03, s * 0.15, 0.7 + mH / 2, 0.9, 0, { c: 0.004 });
+      for (let y = 0.95; y < mH + 0.4; y += 0.28) b.rod(P.safetyYellow, [-0.15, y, 0.9], [0.15, y, 0.9], 0.009, 6);
+      for (let y = 2.4; y < H - 0.3; y += 0.9) b.put(pipe([[-0.17, y, 0.9], [-0.22, y, 1.12], [-0.12, y, 1.3], [0.12, y, 1.3], [0.22, y, 1.12], [0.17, y, 0.9]], 0.009, { radial: 6, bend: 0.08 }), P.safetyYellow);
+      for (const x of [-0.12, 0.12]) b.box(P.safetyYellow, 0.03, H - 2.9, 0.006, x, 2.4 + (H - 2.9) / 2, 1.3, 0, { c: 0, cast: false });
+      // ---- 上横梁 + 导向轮 ----
+      b.side(Y, fillet([[0.1, H - 0.16], [1.0, H - 0.16], [1.0, H - 0.02], [0.1, H - 0.02]], 0.03, 4), 0, 0.22, { bevel: 0.01 });
+      for (const z of [0.2, 0.9]) for (const s of [-1, 1]) {
+        b.cyl(P.rubber, 0.045, 0.04, s * 0.06, H + 0.04, z, 'y', 18);
+        b.cyl(P.steelGrey, 0.02, 0.06, s * 0.06, H + 0.03, z, 'y', 12);
+      }
+      // ---- 车载电控柜 ----
+      b.box(P.lightGrey, 0.38, 1.1, 0.24, 0, 1.55, 1.06, 0, { c: 0.012 });
+      b.box(P.white, 0.34, 1.04, 0.012, 0, 1.55, 1.183, 0, { c: 0.004 });
+      b.box(P.glossBlack, 0.2, 0.13, 0.01, 0, 1.88, 1.19, 0, { c: 0.003 });
+      b.box(P.glowBlue, 0.15, 0.08, 0.004, 0, 1.88, 1.196, 0, { c: 0, cast: false });
+      for (let i = 0; i < 5; i++) b.box(P.midGrey, 0.22, 0.01, 0.01, 0, 1.2 + i * 0.03, 1.192, 0, { c: 0, cast: false });
+      b.box(P.white, 0.16, 0.16, 0.03, 0, 0.62, -0.62, 0, { c: 0.006 });
+      b.box(P.steelGrey, 0.03, 0.2, 0.03, 0, 0.5, -0.62);
+    }), g);
 
-    const warn = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.06, 0.12, 12), lightMat(0xffa000, 1.2));
-    warn.position.set(0, H + 0.2, 0.62);
+    const warn = new THREE.Mesh(once('craneWarn', () => revolve([[0, 0], [0.055, 0], [0.055, 0.02], [0.05, 0.1], [0.03, 0.13], [0, 0.135]], 20)), lightMat(0xffa000, 1.2));
+    warn.position.set(0, H + 0.0, 0.62);
     g.add(warn);
     this.beacon = warn;
 
-    // 载货台（升降）
+    // ---- 载货台 ----
     const car = new THREE.Group();
     this.carriage = car;
-    const cb = new Batcher();
-    cb.box(M.craneOrange, 0.5, 0.75, 0.16, 0, 0.3, 0.46);        // 立柱滑架
-    cb.box(M.craneOrange, 1.05, 0.08, 1.15, 0, -0.08, -0.05);    // 载货台
-    cb.box(M.steelDark, 1.05, 0.1, 0.05, 0, -0.03, -0.62);
-    for (const sx of [-1, 1]) {
-      cb.box(M.safetyYellow, 0.04, 0.2, 1.1, sx * 0.53, 0.05, -0.05); // 侧挡
-      cb.box(M.plasticBlack, 0.06, 0.05, 0.05, sx * 0.53, 0.18, 0.4); // 超宽检测光电
-    }
-    cb.flush(car);
+    solid(bakeOnce('craneCar', (b) => {
+      const Y = P.craneYellow;
+      b.box(Y, 0.46, 0.82, 0.1, 0, 0.34, 0.4, 0, { c: 0.014 });
+      for (const s of [-1, 1]) {
+        b.side(Y, fillet([[-0.62, -0.13], [0.45, -0.13], [0.45, 0.72], [0.36, 0.72, 0.04], [0.2, 0.06, 0.16], [-0.62, -0.03]], 0.02, 5), s * 0.5, 0.05, { bevel: 0.008 });
+        for (const y of [0.02, 0.66]) { b.cyl(P.rubber, 0.05, 0.035, s * 0.12, y, 0.455, 'x', 18); b.box(P.steelDark, 0.06, 0.1, 0.08, s * 0.19, y, 0.45); }
+        b.rod(P.safetyYellow, [s * 0.53, 0.2, -0.6], [s * 0.53, 0.2, 0.3], 0.013, 8);
+        b.rod(P.safetyYellow, [s * 0.53, -0.05, -0.6], [s * 0.53, 0.2, -0.6], 0.013, 8);
+        b.box(P.black, 0.04, 0.05, 0.05, s * 0.535, 0.26, 0.3, 0, { c: 0.006 });
+      }
+      b.box(P.steelDark, 0.96, 0.05, 1.04, 0, -0.105, -0.08, 0, { c: 0.008 });
+      b.box(Y, 1.0, 0.1, 0.05, 0, -0.08, -0.62, 0, { c: 0.01 });
+      b.cyl(P.midGrey, 0.055, 0.2, 0.18, -0.03, -0.35, 'x', 18);
+      b.cyl(P.steelGrey, 0.045, 0.7, 0, -0.045, 0.32, 'x', 14);
+    }), car);
     g.add(car);
 
-    // 伸缩货叉（两级）
-    this.forkStages = [];
-    for (let i = 0; i < 2; i++) {
-      const st = new THREE.Group();
-      const fb = new Batcher();
-      for (const sz of [-0.25, 0.25]) {
-        fb.box(i === 0 ? M.steelGrey : M.galv, 0.98, 0.045, i === 0 ? 0.14 : 0.11, 0, -0.012 - i * 0.004, sz - 0.05);
-      }
-      fb.flush(st);
+    // ---- 伸缩货叉（两级）----
+    this.forkStages = [0, 1].map((i) => {
+      const st = solid(bakeOnce('fork' + i, (b) => {
+        for (const z of [-0.3, 0.2]) {
+          if (i === 0) {
+            b.box(P.steelGrey, 0.98, 0.04, 0.15, 0, -0.045, z, 0, { c: 0.006 });
+            for (let k = 0; k < 5; k++) b.cyl(P.chrome, 0.016, 0.006, -0.4 + k * 0.2, -0.045, z + 0.077, 'z', 12, { cast: false });
+          } else {
+            b.box(P.chrome, 1.0, 0.024, 0.11, 0, -0.012, z, 0, { c: 0.005 });
+            for (const x of [-0.3, 0.3]) b.box(P.rubber, 0.2, 0.004, 0.07, x, 0.001, z, 0, { c: 0.001, cast: false });
+          }
+        }
+      }));
       car.add(st);
-      this.forkStages.push(st);
-    }
+      return st;
+    });
     this.forkTip = this.forkStages[1];
-
     scene.add(g);
   }
 

@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>智能工厂物流调度仿真</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%231f6feb'/%3E%3Crect x='7' y='9' width='18' height='6' rx='2' fill='%23fff'/%3E%3Crect x='5' y='16' width='22' height='6' rx='2' fill='%23fff'/%3E%3Ccircle cx='10' cy='25' r='2.4' fill='%23fff'/%3E%3Ccircle cx='22' cy='25' r='2.4' fill='%23fff'/%3E%3C/svg%3E" />
   <style>
     :root {
       --bg: #0d1117;
@@ -166,17 +167,34 @@
     #inspector .route { margin-top: 8px; color: var(--muted); font-size: 11.5px; line-height: 1.6; }
     #inspector .route b { color: var(--text); font-weight: 500; }
 
+    /* 漫游模式：收起全部面板，只留画面 */
+    body.tour #left { transform: translateX(-340px); }
+    body.tour #right { transform: translateX(340px); }
+    body.tour #layers { transform: translate(-50%, 80px); }
+    body.tour #inspector { display: none; }
+    body.tour .side, body.tour #layers { pointer-events: none; }
+    #layers { transition: transform 0.3s ease; }
+    #caption { position: fixed; left: 40px; bottom: 44px; z-index: 12; opacity: 0; transition: opacity 0.6s; pointer-events: none;
+      text-shadow: 0 1px 14px rgba(0,0,0,0.7); max-width: 70vw; }
+    #caption.show { opacity: 1; }
+    #caption b { display: block; font-size: 30px; font-weight: 700; color: #fff; letter-spacing: 1px; }
+    #caption span { color: #d5e0ea; font-size: 14px; }
+
     #panels-toggle { display: none; }
     #loading { position: fixed; inset: 0; display: grid; place-items: center; background: var(--bg); z-index: 50;
       color: var(--muted); font-size: 13px; letter-spacing: 1px; transition: opacity 0.4s; }
 
+    @media (max-width: 1500px) {
+      .legend { display: none; }
+      .brand small { display: none; }
+    }
     @media (max-width: 1200px) {
       .side { width: 280px; }
       .legend { display: none; }
     }
     @media (max-width: 900px) {
       #topbar { gap: 8px; padding: 0 8px; overflow-x: auto; }
-      .brand > div:last-child, .clock + .chip, #views { display: none; }
+      .brand > div:last-child, .clock + .chip, #views, #quality { display: none; }
       .clock { font-size: 14px; padding: 0 6px; }
       .seg button, .btn { padding: 6px 7px; }
       #panels-toggle { display: inline-block; }
@@ -203,7 +221,14 @@
       <button data-view="asrs">立体库</button>
       <button data-view="cells">加工区</button>
       <button data-view="docks">月台</button>
+      <button data-view="office">中控室</button>
       <button data-view="top">俯视</button>
+    </div>
+    <button class="btn" id="btn-tour">▶ 漫游</button>
+    <div class="seg" id="modes">
+      <button data-mode="day" class="on">日间</button>
+      <button data-mode="dusk">黄昏</button>
+      <button data-mode="night">夜班</button>
     </div>
     <div class="seg" id="speeds">
       <button data-speed="1" class="on">1×</button>
@@ -269,6 +294,11 @@
     <label class="tog"><input type="checkbox" id="t-field" checked />安全场</label>
     <label class="tog"><input type="checkbox" id="t-heat" />热力图</label>
     <label class="tog"><input type="checkbox" id="t-cut" checked />墙体剖切</label>
+    <div class="seg" id="quality" title="画质">
+      <button data-q="high" class="on">高</button>
+      <button data-q="mid">中</button>
+      <button data-q="low">低</button>
+    </div>
     <div class="legend">
       <span><i class="dot" style="background:#3fb6ff"></i>运行</span>
       <span><i class="dot" style="background:#2979ff"></i>负载</span>
@@ -279,6 +309,7 @@
     </div>
   </div>
 
+  <div id="caption"><b></b><span></span></div>
   <div id="inspector" class="card"></div>
   <canvas id="app"></canvas>
   <script type="module" src="/src/main.js"></script>

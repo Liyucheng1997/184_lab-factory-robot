@@ -1,8 +1,10 @@
 // 六轴工业机器人：正向运动学层级 + 解析逆解（腕部竖直向下的上下料姿态）
 // J1 绕竖直轴回转；J2/J3 俯仰构成平面二连杆；J5 保证工具垂直向下；J6 对齐夹爪
 import * as THREE from 'three';
-import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
-import { M } from '../core/materials.js';
+import { fillet, linkShape, pipe, revolve, rrect } from '../core/geo.js';
+import { P } from '../core/paint.js';
+import { canvasTex, decal } from '../core/materials.js';
+import { bakeOnce, solid } from '../core/batcher.js';
 import { smooth, clamp01 } from '../core/proc.js';
 
 const PED = 0.45;      // 底座高度
@@ -12,10 +14,20 @@ const L2 = 1.1;        // 大臂
 const L3 = 1.2;        // 小臂（肘 → 腕心）
 const LT = 0.34;       // 腕心 → TCP（夹爪指尖中心）
 
+let brand = null;
+const brandTex = () => brand ??= canvasTex(1024, 234, (ctx) => {
+  ctx.fillStyle = '#ffffff';
+  ctx.textBaseline = 'middle';
+  ctx.font = '900 150px "Segoe UI", sans-serif';
+  ctx.fillText('NEXA', 20, 122);
+  ctx.font = '600 84px "Segoe UI", sans-serif';
+  ctx.fillText('R210-50', 500, 128);
+});
+
 const wrapPi = (a) => Math.atan2(Math.sin(a), Math.cos(a));
 
 export class RobotArm {
-  constructor(parent, base, { color = M.robotOrange } = {}) {
+  constructor(parent, base) {
     this.base = base.clone();
     this.group = new THREE.Group();
     this.group.position.copy(base);
@@ -24,75 +36,174 @@ export class RobotArm {
     this.cyl = { th: 0, rho: 1.2, y: 1.6 };   // 当前 TCP（柱坐标）
     this.toolYaw = 0;
     this.grip = 1;
-    this.build(color);
+    this.build();
     this.solveCyl(this.cyl.th, this.cyl.rho, this.cyl.y, 0);
   }
 
-  build(mat) {
-    const dark = M.steelDark;
-    const rb = (w, h, d, r = 0.04) => new RoundedBoxGeometry(w, h, d, 3, r);
-    const add = (parent, geo, material, x = 0, y = 0, z = 0, rx = 0, rz = 0) => {
-      const m = new THREE.Mesh(geo, material);
-      m.position.set(x, y, z);
-      m.rotation.set(rx, 0, rz);
-      m.castShadow = true;
-      parent.add(m);
-      return m;
+  build() {
+    const grp = (parent, x = 0, y = 0, z = 0) => {
+      const g = new THREE.Group();
+      g.position.set(x, y, z);
+      parent.add(g);
+      return g;
+    };
+    const O = P.robotOrange, D = P.steelDark;
+    const boltRing = (b, x, r, n, s, br = 0.011) => { // 关节端盖螺栓圈（轴向 x）
+      for (let i = 0; i < n; i++) {
+        const t = (i / n) * Math.PI * 2;
+        b.bolt(P.galv, x, Math.sin(t) * r, Math.cos(t) * r, 'x', br);
+      }
+    };
+    // 伺服电机：法兰 + 黑色机身 + 接插件
+    const servo = (b, x, y, z, axis, dir, r, len) => {
+      const at = (d) => [x + (axis === 'x' ? dir * d : 0), y + (axis === 'y' ? dir * d : 0), z + (axis === 'z' ? dir * d : 0)];
+      b.cyl(P.steelGrey, r * 1.12, 0.022, ...at(0.011), axis, 24);
+      b.cyl(P.black, r, len, ...at(0.02 + len / 2), axis, 24, { c: 0.012 });
+      b.cyl(P.steelDark, r * 0.86, 0.03, ...at(len + 0.03), axis, 24, { c: 0.01 });
     };
 
-    // 底座
-    add(this.group, rb(0.72, PED, 0.72, 0.03), M.steelGrey, 0, PED / 2, 0);
-    add(this.group, new THREE.BoxGeometry(0.9, 0.03, 0.9), dark, 0, 0.015, 0);
-    add(this.group, new THREE.CylinderGeometry(0.32, 0.36, 0.22, 32), mat, 0, PED + 0.11, 0);
+    // ================= 底座 =================
+    solid(bakeOnce('armBase', (b) => {
+      b.box(P.steelGrey, 0.98, 0.03, 0.98, 0, 0.015, 0, 0, { c: 0.008 });
+      for (const x of [-1, 1]) for (const z of [-1, 1]) {
+        b.bolt(P.galv, x * 0.43, 0.04, z * 0.43, 'y', 0.02);
+        b.bolt(P.galv, x * 0.43, 0.04, z * 0.18, 'y', 0.02);
+      }
+      // 钢制立座
+      b.plan(P.anthracite, rrect(0.7, 0.7, 0.08, 5), 0.03, PED - 0.03, { bevel: 0.012 });
+      b.plan(P.steelGrey, rrect(0.76, 0.76, 0.1, 5), PED - 0.03, PED, { bevel: 0.006 });
+      for (let i = 0; i < 8; i++) b.bolt(P.galv, Math.cos(i * 0.785 + 0.39) * 0.335, PED + 0.008, Math.sin(i * 0.785 + 0.39) * 0.335, 'y', 0.015);
+      // 铸造底座：下宽上窄
+      b.put(revolve([[0, PED], [0.3, PED], [0.305, PED + 0.035], [0.255, PED + 0.07], [0.235, PED + 0.12], [0.25, PED + 0.17], [0.285, PED + 0.195], [0.285, PED + 0.215], [0, PED + 0.215]], 44), O);
+      // 后部接线面板 + 重载连接器
+      b.box(O, 0.3, 0.15, 0.16, 0, PED + 0.1, -0.27, 0, { c: 0.02 });
+      b.box(D, 0.24, 0.1, 0.012, 0, PED + 0.1, -0.354);
+      for (const x of [-0.07, 0.03]) {
+        b.box(P.steelGrey, 0.07, 0.07, 0.05, x, PED + 0.1, -0.375, 0, { c: 0.01 });
+        b.put(pipe([[x, PED + 0.1, -0.39], [x, PED + 0.08, -0.5], [x + 0.02, 0.1, -0.52], [x + 0.05, 0.03, -0.42]], 0.018, { bend: 0.09 }), P.cable);
+      }
+      b.box(P.white, 0.12, 0.07, 0.004, 0, 0.28, 0.352, 0, { cast: false });
+      b.box(P.safetyYellow, 0.09, 0.08, 0.004, 0.2, 0.28, 0.352, 0, { cast: false });
+    }), this.group);
 
-    // J1 回转座
-    this.turret = new THREE.Group();
-    this.turret.position.y = PED + 0.22;
-    this.group.add(this.turret);
-    add(this.turret, new THREE.CylinderGeometry(0.3, 0.32, 0.18, 32), mat, 0, 0.09, 0);
-    add(this.turret, rb(0.5, 0.42, 0.56, 0.06), mat, 0, 0.36, 0.1);
-    add(this.turret, new THREE.CylinderGeometry(0.11, 0.11, 0.26, 20), dark, -0.2, 0.3, -0.22); // J1 电机
-    add(this.turret, new THREE.CylinderGeometry(0.1, 0.1, 0.2, 20), dark, 0.32, H0 - this.turret.position.y, A1, 0, Math.PI / 2); // J2 电机
+    // ================= J1 回转座 =================
+    this.turret = grp(this.group, 0, PED + 0.22, 0);
+    const SY = H0 - PED - 0.22;
+    solid(bakeOnce('armTurret', (b) => {
+      b.put(revolve([[0, 0], [0.285, 0], [0.29, 0.008], [0.29, 0.07], [0.265, 0.1], [0, 0.1]], 44), O);
+      // 铸造叉座：由回转盘过渡到肩轴
+      const prof = fillet([[-0.24, 0.07, 0.02], [0.24, 0.07, 0.03], [A1 + 0.17, SY - 0.1, 0.08], [A1 + 0.18, SY + 0.08, 0.1], [A1 + 0.08, SY + 0.19, 0.12], [A1 - 0.1, SY + 0.18, 0.12], [A1 - 0.2, SY + 0.02, 0.12], [-0.2, 0.3, 0.12]], 0.05, 7);
+      b.side(O, prof, 0.195, 0.09, { bevel: 0.016 });
+      b.side(O, prof, -0.195, 0.09, { bevel: 0.016 });
+      b.side(O, fillet([[-0.22, 0.07], [0.2, 0.07], [0.24, 0.24, 0.06], [-0.18, 0.29, 0.06]], 0.03, 5), 0, 0.34, { bevel: 0.01 });
+      // J1/J2 伺服
+      servo(b, -0.07, 0.27, -0.13, 'y', 1, 0.075, 0.2);
+      servo(b, 0.238, SY, A1, 'x', 1, 0.088, 0.19);
+      b.box(P.steelGrey, 0.05, 0.06, 0.07, 0.36, SY + 0.09, A1, 0, { c: 0.01 });
+      b.put(revolve([[0, 0], [0.13, 0], [0.13, 0.014], [0.1, 0.026], [0, 0.026]], 32), D, -0.24, SY, A1, 0, 0, Math.PI / 2);
+      b.at(0, SY, A1, 0, () => boltRing(b, -0.262, 0.112, 10, -1));
+      // 线缆：由回转座中心引出绕向肩部
+      b.put(pipe([[0.05, 0.1, -0.25], [0.05, 0.32, -0.3], [-0.05, 0.62, -0.1], [-0.07, SY + 0.26, A1 - 0.17]], 0.03, { curve: true, radial: 12, seg: 6 }), P.cable);
+      b.cyl(P.steelGrey, 0.038, 0.03, -0.06, SY + 0.17, A1 - 0.215, 'y', 14);
+    }), this.turret);
 
-    // J2 肩
-    this.shoulder = new THREE.Group();
-    this.shoulder.position.set(0, H0 - this.turret.position.y, A1);
-    this.turret.add(this.shoulder);
-    add(this.shoulder, new THREE.CylinderGeometry(0.2, 0.2, 0.42, 28), mat, 0, 0, 0, 0, Math.PI / 2);
-    add(this.shoulder, rb(0.24, L2, 0.3, 0.07), mat, -0.06, L2 / 2, 0);
-    add(this.shoulder, new THREE.CylinderGeometry(0.16, 0.16, 0.36, 28), mat, -0.02, L2, 0, 0, Math.PI / 2);
-    // 平衡缸
-    add(this.shoulder, new THREE.CylinderGeometry(0.045, 0.045, L2 * 0.75, 12), M.galv, 0.17, L2 * 0.42, -0.12);
-
-    // J3 肘
-    this.elbow = new THREE.Group();
-    this.elbow.position.set(0, L2, 0);
-    this.shoulder.add(this.elbow);
-    add(this.elbow, rb(0.34, 0.34, 0.5, 0.07), mat, 0, 0, 0.02);
-    add(this.elbow, new THREE.CylinderGeometry(0.1, 0.1, 0.3, 20), dark, 0, 0, -0.32, Math.PI / 2); // J4 电机
-    const fore = new THREE.CylinderGeometry(0.085, 0.11, L3 - 0.3, 24);
-    add(this.elbow, fore, mat, 0, 0, 0.25 + (L3 - 0.3) / 2, Math.PI / 2);
-
-    // J5 腕
-    this.wrist = new THREE.Group();
-    this.wrist.position.set(0, 0, L3);
-    this.elbow.add(this.wrist);
-    add(this.wrist, new THREE.CylinderGeometry(0.09, 0.09, 0.22, 20), mat, 0, 0, 0, 0, Math.PI / 2);
-
-    // J6 法兰 + 气动夹爪
-    this.tool = new THREE.Group();
-    this.wrist.add(this.tool);
-    add(this.tool, new THREE.CylinderGeometry(0.07, 0.07, 0.06, 20), dark, 0, 0, 0.1, Math.PI / 2);
-    add(this.tool, rb(0.2, 0.12, 0.12, 0.02), M.steelGrey, 0, 0, 0.18);
-    add(this.tool, new THREE.BoxGeometry(0.04, 0.03, 0.03), M.galv, 0.11, 0.04, 0.16); // 气管接头
-    this.fingers = [];
+    // ================= J2 大臂 =================
+    this.shoulder = grp(this.turret, 0, SY, A1);
+    solid(bakeOnce('armUpper', (b) => {
+      // 连杆本体：两侧面板 + 收窄中段，形成工字截面的铸件感
+      b.side(O, linkShape(0, 0, 0.165, 0, L2, 0.135, 16), 0, 0.17, { bevel: 0.022 });
+      b.side(O, linkShape(0, 0.02, 0.182, 0, L2 - 0.02, 0.15, 16), 0, 0.075, { bevel: 0.014 });
+      // 侧面减重凹槽（深色内衬，贴品牌字）
+      for (const s of [-1, 1]) {
+        b.side(P.anthracite, fillet([[-0.075, 0.27], [0.075, 0.27], [0.062, L2 - 0.24], [-0.062, L2 - 0.24]], 0.035, 5), s * 0.0825, 0.008, { bevel: 0.002, cast: false });
+        // 肩、肘轴端盖
+        b.cyl(O, 0.15, 0.03, s * 0.095, 0, 0, 'x', 36, { c: 0.01 });
+        b.cyl(D, 0.085, 0.03, s * 0.103, 0, 0, 'x', 28, { c: 0.008 });
+        boltRing(b, s * 0.113, 0.12, 12, s);
+        b.cyl(O, 0.122, 0.03, s * 0.095, L2, 0, 'x', 32, { c: 0.01 });
+        b.cyl(D, 0.068, 0.03, s * 0.103, L2, 0, 'x', 24, { c: 0.008 });
+        boltRing(b, s * 0.113, 0.097, 10, s, 0.009);
+      }
+      // 背侧管线包 + 固定卡箍
+      b.put(pipe([[-0.06, 0.12, -0.2], [-0.03, 0.4, -0.24], [0, 0.75, -0.235], [0.02, L2 - 0.02, -0.25], [0.02, L2 + 0.13, -0.18]], 0.03, { curve: true, radial: 12, seg: 7 }), P.cable);
+      for (const y of [0.34, 0.8]) {
+        b.box(P.steelGrey, 0.09, 0.035, 0.07, -0.01, y, -0.21, 0, { c: 0.008 });
+        b.cyl(P.steelGrey, 0.04, 0.04, -0.01, y, -0.238, 'y', 16);
+      }
+    }), this.shoulder);
+    // 品牌贴花
     for (const s of [-1, 1]) {
-      const f = add(this.tool, new THREE.BoxGeometry(0.03, 0.08, 0.12), M.galv, s * 0.12, 0, LT - 0.04);
+      const d = decal(brandTex(), 0.46, 0.105, { rough: 0.35, layer: 4 });
+      d.position.set(s * 0.0905, L2 / 2 + 0.01, 0);
+      d.rotation.set(0, s * Math.PI / 2, 0);
+      d.rotateZ(Math.PI / 2);
+      this.shoulder.add(d);
+    }
+
+    // ================= J3 肘 + 小臂 =================
+    this.elbow = grp(this.shoulder, 0, L2, 0);
+    solid(bakeOnce('armFore', (b) => {
+      // 肘部叉座包住大臂端部
+      const prof = fillet([[-0.24, -0.09, 0.05], [0.12, -0.15, 0.08], [0.27, -0.12, 0.05], [0.29, 0.13, 0.05], [0.08, 0.2, 0.08], [-0.24, 0.18, 0.06]], 0.05, 6);
+      for (const s of [-1, 1]) b.side(O, prof, s * 0.155, 0.075, { bevel: 0.016 });
+      b.box(O, 0.3, 0.2, 0.1, 0, 0.03, 0.235, 0, { c: 0.025 });
+      b.box(O, 0.3, 0.09, 0.42, 0, 0.165, 0.02, 0, { c: 0.028 });
+      b.box(O, 0.3, 0.2, 0.06, 0, 0.05, -0.215, 0, { c: 0.02 });
+      // 三联腕部电机
+      servo(b, -0.09, 0.09, -0.245, 'z', -1, 0.052, 0.16);
+      servo(b, 0.09, 0.09, -0.245, 'z', -1, 0.052, 0.16);
+      servo(b, 0, -0.015, -0.245, 'z', -1, 0.052, 0.13);
+      for (const s of [-1, 1]) { b.cyl(D, 0.075, 0.016, s * 0.198, 0, 0, 'x', 24); boltRing(b, s * 0.196, 0.098, 8, s, 0.009); }
+      // 小臂：铸造锥筒，根部与端部加粗
+      b.put(revolve([[0.0, 0.27], [0.15, 0.27], [0.155, 0.285], [0.155, 0.32], [0.128, 0.37], [0.112, 0.46], [0.094, L3 - 0.3], [0.098, L3 - 0.27], [0.105, L3 - 0.25], [0.105, L3 - 0.2], [0.08, L3 - 0.18], [0, L3 - 0.18]], 36), O, 0, 0, 0, Math.PI / 2);
+      b.cyl(P.steelGrey, 0.108, 0.018, 0, 0, L3 - 0.225, 'z', 32);
+      // 腕叉
+      const fork = linkShape(L3 - 0.2, 0, 0.09, L3, 0, 0.074, 12);
+      for (const s of [-1, 1]) {
+        b.side(O, fork, s * 0.086, 0.036, { bevel: 0.01 });
+        b.cyl(D, 0.05, 0.014, s * 0.108, 0, L3, 'x', 22);
+        boltRing(b, s * 0.106, 0, 1, s, 0.012);
+      }
+      // 小臂上方管线
+      b.put(pipe([[0.02, 0.2, -0.17], [0.02, 0.27, 0.02], [0.02, 0.235, 0.3], [0, 0.165, 0.6], [0, 0.155, L3 - 0.28], [0, 0.2, L3 - 0.05]], 0.026, { curve: true, radial: 12, seg: 7 }), P.cable);
+      for (const z of [0.45, L3 - 0.3]) { b.box(P.steelGrey, 0.05, 0.06, 0.035, 0, 0.12, z, 0, { c: 0.006 }); b.cyl(P.steelGrey, 0.035, 0.04, 0, z < 0.6 ? 0.19 : 0.155, z, 'z', 16); }
+    }), this.elbow);
+
+    // ================= J5 腕 =================
+    this.wrist = grp(this.elbow, 0, 0, L3);
+    solid(bakeOnce('armWrist', (b) => {
+      b.cyl(O, 0.07, 0.13, 0, 0, 0, 'x', 30, { c: 0.01 });
+      b.put(revolve([[0, 0.02], [0.066, 0.02], [0.066, 0.06], [0.055, 0.078], [0, 0.078]], 28), O, 0, 0, 0, Math.PI / 2);
+      b.put(pipe([[0, 0.2, -0.05], [0, 0.2, 0.06], [0.03, 0.12, 0.13], [0.06, 0.06, 0.15]], 0.017, { curve: true, radial: 10, seg: 6 }), P.cable);
+    }), this.wrist);
+
+    // ================= J6 法兰 + 快换盘 + 伺服夹爪 =================
+    this.tool = grp(this.wrist);
+    solid(bakeOnce('armTool', (b) => {
+      b.cyl(P.steelGrey, 0.052, 0.02, 0, 0, 0.088, 'z', 28);
+      b.cyl(P.alu, 0.062, 0.022, 0, 0, 0.11, 'z', 30);
+      b.cyl(P.blue, 0.058, 0.012, 0, 0, 0.127, 'z', 30);
+      b.box(P.anthracite, 0.21, 0.105, 0.085, 0, 0, 0.176, 0, { c: 0.012 });
+      b.box(P.alu, 0.3, 0.075, 0.02, 0, 0, 0.226, 0, { c: 0.004 });
+      for (const y of [-0.026, 0.026]) b.rod(P.chrome, [-0.145, y, 0.236], [0.145, y, 0.236], 0.0065, 10);
+      b.cyl(P.brass, 0.008, 0.03, 0.115, 0.03, 0.16, 'x', 10);
+      b.cyl(P.brass, 0.008, 0.03, 0.115, -0.01, 0.16, 'x', 10);
+      b.put(pipe([[0.13, 0.03, 0.16], [0.17, 0.05, 0.14], [0.12, 0.09, 0.1], [0.06, 0.065, 0.1]], 0.006, { curve: true, radial: 6 }), P.blue);
+      b.cyl(P.glowBlue, 0.005, 0.006, -0.06, 0.054, 0.17, 'y', 8, { c: 0, cast: false });
+    }), this.tool);
+    this.fingers = [];
+    const finger = bakeOnce('armFinger', (b) => {
+      b.box(P.steelGrey, 0.05, 0.085, 0.03, 0.012, 0, -0.045, 0, { c: 0.004 });
+      b.box(P.alu, 0.022, 0.065, 0.1, 0.006, 0, 0.0, 0, { c: 0.004 });
+      b.box(P.black, 0.012, 0.06, 0.05, -0.011, 0, 0.032, 0, { c: 0.002 });
+    });
+    for (const s of [-1, 1]) {
+      const f = solid(finger, this.tool);
+      f.position.set(s * 0.12, 0, LT - 0.04);
+      if (s < 0) f.rotation.z = Math.PI;
       this.fingers.push(f);
     }
-    this.tcpAnchor = new THREE.Group();
-    this.tcpAnchor.position.set(0, 0, LT - 0.02);
-    this.tool.add(this.tcpAnchor);
+    this.tcpAnchor = grp(this.tool, 0, 0, LT - 0.02);
   }
 
   setGrip(open) {

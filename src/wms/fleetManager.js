@@ -48,6 +48,7 @@ export class FleetManager {
     this.claimMesh.renderOrder = 1;
     this.claimMesh.frustumCulled = false;
     this.claimMesh.count = 0;
+    this.claimMesh.layers.set(1); // 仅主画面，不进地坪倒影
     scene.add(this.claimMesh);
     this.showClaims = true;
   }

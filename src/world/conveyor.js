@@ -1,19 +1,35 @@
-// 动力辊筒输送线（可倾斜）：侧板、辊筒、支腿、驱动电机、光电开关
-// 辊筒采用条纹贴图，滚动 UV 偏移即可表现转动，所有辊筒合并为单网格
+// 动力辊筒输送线（可倾斜）：铝型材侧梁、辊筒、可调支腿、减速电机、光电开关、侧导向
 import * as THREE from 'three';
-import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { TRANSFER_H } from '../config.js';
 import { Batcher } from '../core/batcher.js';
-import { M, makeRollerTexture } from '../core/materials.js';
+import { P } from '../core/paint.js';
+import { pipe, rrect } from '../core/geo.js';
+import { rollerTexture, rollerGeometry } from '../fleet/amrModel.js';
 
-const ROLLER_R = 0.032;
+const ROLLER_R = 0.03;
 const PITCH = 0.125;
+
+// 减速电机：散热筋电机 + 蜗轮箱，输出轴沿 x
+export function gearMotor(b, x, y, z, s = 1, ry = 0) {
+  b.at(x, y, z, ry, () => {
+    b.box(P.steelGrey, 0.13, 0.15, 0.15, 0, 0, 0, 0, { c: 0.018 });
+    b.cyl(P.steelGrey, 0.05, 0.02, s * 0.07, 0, 0, 'x', 20);
+    b.cyl(P.midGrey, 0.062, 0.22, 0, 0, 0.19, 'z', 22);
+    for (let i = 0; i < 12; i++) {
+      const a = (i / 12) * Math.PI * 2;
+      b.box(P.midGrey, 0.006, 0.02, 0.17, Math.cos(a) * 0.066, Math.sin(a) * 0.066, 0.19, 0, { rz: a + Math.PI / 2, c: 0, cast: false });
+    }
+    b.cyl(P.steelDark, 0.068, 0.045, 0, 0, 0.315, 'z', 22);
+    b.box(P.steelDark, 0.075, 0.045, 0.09, 0, 0.082, 0.17);
+    b.cyl(P.galv, 0.009, 0.03, 0.045, 0.085, 0.15, 'x', 10);
+  });
+}
 
 export class Conveyor {
   /**
    * @param parent THREE.Object3D
    * @param a,b   {x,z} 世界坐标：输送中心线起止点（载具在其间运动）
-   * @param opts  { width, h0, h1, motor, sensors, legs }
+   * @param opts  { width, h0, h1, motor, sensors, legs, guides }
    */
   constructor(parent, a, b, opts = {}) {
     const { width = 0.98, h0 = TRANSFER_H, h1 = h0, motor = true, sensors = true, legs = true, guides = false } = opts;
@@ -29,72 +45,80 @@ export class Conveyor {
     this.group.position.set(a.x, 0, a.z);
     this.group.rotation.y = Math.atan2(dx, dz);
     parent.add(this.group);
-
-    const inner = new THREE.Group();
-    inner.position.y = h0;
-    inner.rotation.x = -Math.atan2(h1 - h0, flat);
-    this.group.add(inner);
+    const pitch = -Math.atan2(h1 - h0, flat);
 
     // ---- 辊筒 ----
-    this.tex = makeRollerTexture();
-    this.rollerMat = new THREE.MeshStandardMaterial({ map: this.tex, roughness: 0.35, metalness: 0.85 });
-    const rollers = [];
-    const proto = new THREE.CylinderGeometry(ROLLER_R, ROLLER_R, width - 0.04, 14, 1, true).toNonIndexed();
+    this.tex = rollerTexture();
     const n = Math.max(2, Math.floor((len - 0.04) / PITCH));
     const start = (len - (n - 1) * PITCH) / 2;
-    for (let i = 0; i < n; i++) {
-      const g = proto.clone();
-      g.rotateZ(Math.PI / 2);
-      g.translate(0, -ROLLER_R, start + i * PITCH);
-      rollers.push(g);
-    }
-    const rollerMesh = new THREE.Mesh(mergeGeometries(rollers, false), this.rollerMat);
-    rollerMesh.receiveShadow = true;
-    inner.add(rollerMesh);
-    rollers.forEach((g) => g.dispose());
+    const zs = Array.from({ length: n }, (_, i) => +(start + i * PITCH).toFixed(4));
+    const rollers = new THREE.Mesh(rollerGeometry(ROLLER_R, width - 0.03, zs, -ROLLER_R),
+      new THREE.MeshStandardMaterial({ map: this.tex, roughness: 0.24, metalness: 1 }));
+    rollers.position.y = h0;
+    rollers.rotation.x = pitch;
+    rollers.castShadow = rollers.receiveShadow = true;
+    this.group.add(rollers);
 
-    // ---- 侧板 / 支腿 / 驱动 ----
-    const bi = new Batcher();
-    const half = width / 2 + 0.025;
-    for (const s of [-1, 1]) {
-      bi.box(M.galv, 0.04, 0.16, len, s * half, -0.07, len / 2);
-      bi.box(M.galv, 0.06, 0.012, len, s * (half - 0.01), 0.004, len / 2);
-      if (guides) bi.box(M.safetyYellow, 0.03, 0.05, len - 0.1, s * (half + 0.005), 0.12, len / 2);
-    }
-    // 横撑
-    for (let z = 0.1; z < len; z += 1.0) bi.box(M.galv, width, 0.03, 0.04, 0, -0.14, z);
-    if (sensors) {
-      // 末端光电开关 + 反光板
-      bi.box(M.safetyYellow, 0.05, 0.07, 0.05, -half - 0.03, 0.06, len - 0.2);
-      bi.box(M.plasticBlack, 0.02, 0.04, 0.03, -half + 0.003, 0.06, len - 0.2);
-      bi.box(M.red, 0.01, 0.05, 0.05, half + 0.02, 0.06, len - 0.2);
-      bi.box(M.safetyYellow, 0.05, 0.07, 0.05, -half - 0.03, 0.06, 0.25);
-    }
-    bi.flush(inner);
-
-    const bo = new Batcher();
-    if (legs) {
-      const nLeg = Math.max(2, Math.ceil(flat / 1.1) + 1);
-      for (let i = 0; i < nLeg; i++) {
-        const t = i / (nLeg - 1);
-        const z = 0.08 + t * (flat - 0.16);
-        const h = h0 + (h1 - h0) * (z / flat) - 0.15;
-        for (const s of [-1, 1]) {
-          bo.box(M.galv, 0.05, h, 0.05, s * (half - 0.03), h / 2, z);
-          bo.box(M.steelDark, 0.12, 0.02, 0.12, s * (half - 0.03), 0.01, z);
+    const B = new Batcher();
+    const half = width / 2 + 0.022;
+    B.at(0, h0, 0, 0, () => {
+      for (const s of [-1, 1]) {
+        // C 型侧梁：腹板 + 上下翼 + 蓝色装饰压条
+        B.box(P.alu, 0.012, 0.15, len, s * half, -0.07, len / 2, 0, { c: 0.002 });
+        B.box(P.alu, 0.042, 0.01, len, s * (half + 0.018), 0.002, len / 2, 0, { c: 0.002 });
+        B.box(P.alu, 0.042, 0.01, len, s * (half + 0.018), -0.143, len / 2, 0, { c: 0.002 });
+        B.box(P.navy, 0.006, 0.05, len - 0.02, s * (half + 0.008), -0.1, len / 2, 0, { c: 0.001, cast: false });
+        for (const z of zs) B.bolt(P.steelGrey, s * (half + 0.008), -ROLLER_R, z, 'x', 0.011);
+        if (guides) {
+          const x = s * (half + 0.012);
+          B.rod(P.safetyYellow, [x, 0.125, 0.04], [x, 0.125, len - 0.04], 0.014, 12);
+          const m = Math.max(2, Math.round(len / 0.6));
+          for (let i = 0; i <= m; i++) {
+            const z = 0.08 + (i / m) * (len - 0.16);
+            B.box(P.steelDark, 0.008, 0.13, 0.03, x + s * 0.012, 0.062, z, 0, { c: 0.002 });
+            B.cyl(P.steelDark, 0.018, 0.022, x, 0.125, z, 'z', 10, { c: 0.002 });
+          }
         }
-        bo.box(M.galv, width - 0.1, 0.03, 0.03, 0, Math.min(0.2, h * 0.4), z);
+      }
+      for (let z = 0.12; z < len; z += 0.8) B.box(P.alu, width, 0.04, 0.04, 0, -0.12, z, 0, { c: 0.003 });
+      if (sensors) {
+        for (const z of [len - 0.2, 0.25]) {
+          B.box(P.steelDark, 0.006, 0.09, 0.03, -half - 0.04, 0.035, z);
+          B.box(P.black, 0.03, 0.045, 0.024, -half - 0.022, 0.062, z);
+          B.box(P.glowBlue, 0.006, 0.006, 0.01, -half - 0.022, 0.087, z, 0, { c: 0, cast: false });
+          B.box(P.steelDark, 0.006, 0.09, 0.03, half + 0.04, 0.035, z);
+          B.cyl(P.red, 0.018, 0.008, half + 0.033, 0.062, z, 'x', 14);
+          B.put(pipe([[-half - 0.022, 0.05, z - 0.02], [-half - 0.05, 0.0, z - 0.04], [-half - 0.045, -0.12, z - 0.1]], 0.004, { radial: 5 }), P.cable, 0, 0, 0, 0, 0, 0, { cast: false });
+        }
+        // 走线槽
+        B.box(P.lightGrey, 0.03, 0.035, len - 0.2, -half - 0.03, -0.17, len / 2);
+      }
+    }, pitch);
+
+    if (legs) {
+      const nLeg = Math.max(2, Math.ceil(flat / 1.25) + 1);
+      for (let i = 0; i < nLeg; i++) {
+        const z = 0.1 + (i / (nLeg - 1)) * (flat - 0.2);
+        const h = h0 + (h1 - h0) * (z / flat) - 0.148;
+        for (const s of [-1, 1]) {
+          const x = s * (half + 0.016);
+          B.box(P.alu, 0.045, h - 0.06, 0.045, x, 0.06 + (h - 0.06) / 2, z, 0, { c: 0.003 });
+          B.box(P.black, 0.003, h - 0.08, 0.009, x + s * 0.022, 0.06 + (h - 0.06) / 2, z, 0, { c: 0, cast: false });
+          B.box(P.steelDark, 0.05, 0.07, 0.11, x, h - 0.02, z);
+          B.cyl(P.galv, 0.009, 0.07, x, 0.045, z, 'y', 8, { c: 0 });
+          B.cyl(P.black, 0.042, 0.018, x, 0.009, z, 'y', 18);
+        }
+        if (h > 0.25) B.box(P.alu, width - 0.02, 0.035, 0.035, 0, Math.min(0.2, h * 0.45), z, 0, { c: 0.003 });
       }
     }
     if (motor) {
-      // 驱动电机 + 减速机，悬挂在一端下方
-      const mz = Math.min(flat - 0.3, flat * 0.85);
-      const my = h0 + (h1 - h0) * (mz / flat) - 0.26;
-      bo.box(M.steelGrey, 0.22, 0.16, 0.2, half - 0.18, my, mz);
-      bo.cyl(M.paintGrey, 0.075, 0.24, half + 0.02, my, mz, 'x', 16);
-      bo.cyl(M.steelDark, 0.08, 0.03, half + 0.15, my, mz, 'x', 16);
+      const mz = Math.min(flat - 0.45, flat * 0.68);
+      const my = h0 + (h1 - h0) * (mz / flat) - 0.27;
+      gearMotor(B, half - 0.14, my, mz, 1);
+      // 链条护罩
+      B.side(P.safetyYellow, rrect(0.1, 0.27, 0.05, 6, mz, my + 0.09), half + 0.045, 0.036, { bevel: 0.006 });
     }
-    bo.flush(this.group);
+    B.flush(this.group);
   }
 
   // 沿输送线参数 t∈[0,1] 的世界坐标（托盘底面中心）
@@ -107,7 +131,7 @@ export class Conveyor {
   }
 
   update(dt) {
-    if (this.speed !== 0) this.tex.offset.x -= (this.speed * dt) / (2 * Math.PI * ROLLER_R) * 0.25;
+    if (this.speed !== 0) this.tex.offset.x -= (this.speed * dt) / (2 * Math.PI * ROLLER_R);
   }
 }
 

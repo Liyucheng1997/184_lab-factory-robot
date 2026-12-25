@@ -6,6 +6,8 @@ import { DIRS, dirBetween, yawToDir } from '../core/grid.js';
 import { findPath } from '../core/astar.js';
 import { Proc, wait, tween, smooth } from '../core/proc.js';
 import { buildAMR, drawAMRScreen } from './amrModel.js';
+import { PathRibbon } from './pathRibbon.js';
+import { L_MAIN } from '../core/stage.js';
 
 const HALF = AMR.length / 2 + 0.03;
 const wrapPi = (a) => Math.atan2(Math.sin(a), Math.cos(a));
@@ -64,15 +66,12 @@ export class Robot {
     this.group.userData.robot = this;
     scene.add(this.group);
 
-    this.pathLine = new THREE.Line(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({
-      color, transparent: true, opacity: 0.9, depthWrite: false,
-    }));
-    this.pathLine.frustumCulled = false;
-    this.pathLine.renderOrder = 3;
-    scene.add(this.pathLine);
-    this.goalMarker = new THREE.Mesh(new THREE.RingGeometry(0.28, 0.36, 4, 1).rotateX(-Math.PI / 2).rotateY(Math.PI / 4),
+    this.pathLine = new PathRibbon(color);
+    scene.add(this.pathLine.mesh);
+    this.goalMarker = new THREE.Mesh(new THREE.RingGeometry(0.4, 0.46, 4, 1).rotateX(-Math.PI / 2).rotateY(Math.PI / 4),
       new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.9, depthWrite: false }));
-    this.goalMarker.renderOrder = 3;
+    this.goalMarker.renderOrder = 6;
+    this.goalMarker.layers.set(L_MAIN);
     scene.add(this.goalMarker);
 
     this.screenTimer = Math.random();
@@ -519,12 +518,12 @@ export class Robot {
     this.pathLine.visible = active;
     this.goalMarker.visible = active && !!this.goal;
     if (active) {
-      const pts = [new THREE.Vector3(this.pos.x, 0.05, this.pos.z)];
+      const pts = [[this.pos.x, this.pos.z]];
       for (const c of this.path) {
-        const w = this.grid.cellToWorld(c.c, c.r, 0.05);
-        pts.push(new THREE.Vector3(w.x, w.y, w.z));
+        const w = this.grid.cellToWorld(c.c, c.r);
+        pts.push([w.x, w.z]);
       }
-      this.pathLine.geometry.setFromPoints(pts);
+      this.pathLine.set(pts, t);
       if (this.goal) {
         const w = this.grid.cellToWorld(this.goal.c, this.goal.r);
         this.goalMarker.position.set(w.x, 0.04, w.z);
